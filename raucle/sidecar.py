@@ -86,6 +86,8 @@ SIDECAR_MAX_QUEUE_ENV = "RAUCLE_RECEIPT_SIDECAR_MAX_QUEUE"
 
 _DEFAULT_MAX_QUEUE = 4096
 _DEFAULT_TIMEOUT = 2.0
+_MAX_SUBMIT_BYTES = 16 * 1024 * 1024
+_AUTHENTICATOR_RE = re.compile(r"^[0-9a-f]{64}$")
 #: The accepted clock-skew window for the signed sent-at timestamp: a
 #: submit is acceptable only while |now - sent_at| <= this many seconds.
 #: Combined with retention >= 2 * skew (enforced on the nonce store), a
@@ -428,10 +430,17 @@ def _submit_length_guard(handler: Any) -> tuple[tuple[int, dict[str, Any]] | Non
     Returns ``(None, length)`` when the header parses (verbatim shapes); a
     failure carries the named ``(code, payload)`` answer.
     """
-    try:
-        length = int(handler.headers.get("Content-Length") or "0")
-    except ValueError:
+    lengths = handler.headers.get_all("Content-Length", [])
+    if len(lengths) != 1 or handler.headers.get("Transfer-Encoding") is not None:
+        return (400, {"error": "invalid_request", "detail": "bad framing"}), 0
+    raw = lengths[0]
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 20:
         return (400, {"error": "invalid_request", "detail": "bad length"}), 0
+    length = int(raw)
+    if length < 1:
+        return (400, {"error": "invalid_request", "detail": "bad length"}), 0
+    if length > _MAX_SUBMIT_BYTES:
+        return (413, {"error": "request_too_large"}), 0
     return None, length
 
 
@@ -473,7 +482,9 @@ def _submit_header_guards(
                 ),
             },
         )
-    if not hmac.compare_digest(_mac(sidecar._secret, nonce, sent_at, body), authenticator):
+    if not _AUTHENTICATOR_RE.fullmatch(authenticator) or not hmac.compare_digest(
+        _mac(sidecar._secret, nonce, sent_at, body), authenticator
+    ):
         return (401, {"error": "unauthorized", "detail": "handshake mismatch"})
     return None
 
@@ -612,6 +623,9 @@ def _handle_submit(handler: Any, sidecar: ReceiptSidecar) -> None:
         handler._respond(guard[0], guard[1])
         return
     body = handler.rfile.read(length)
+    if len(body) != length:
+        handler._respond(400, {"error": "invalid_request", "detail": "incomplete body"})
+        return
     nonce = handler.headers.get("X-Raucle-Nonce") or ""
     sent_at_raw = handler.headers.get("X-Raucle-Sidecar-Sent-At") or ""
     authenticator = handler.headers.get("X-Raucle-Sidecar-Auth") or ""

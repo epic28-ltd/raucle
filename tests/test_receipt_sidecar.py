@@ -584,3 +584,93 @@ class TestSecurityResponses:
                 assert "detail" not in body
         finally:
             sc.stop()
+
+
+@pytest.mark.parametrize("cutoff", [0, -1, True, 1.5, 599])
+def test_submit_nonce_purge_cannot_shorten_skew_window(tmp_path, cutoff):
+    from raucle.sidecar_nonce_store import SidecarSubmitNonceStore
+
+    store = SidecarSubmitNonceStore(tmp_path / "nonces.sqlite", skew_seconds=300)
+    try:
+        args = ("a" * 32, "b" * 64, "sha256:" + "c" * 64)
+        assert store.consume(*args).outcome == "first"
+        with pytest.raises(ValueError):
+            store.purge_expired(older_than_seconds=cutoff)
+        assert store.consume(*args).outcome == "duplicate"
+    finally:
+        store.close()
+
+
+def test_submit_nonce_retained_at_inclusive_timestamp_boundary(tmp_path, monkeypatch):
+    from raucle.sidecar_nonce_store import SidecarSubmitNonceStore
+
+    monkeypatch.setattr("raucle.sidecar_nonce_store._now", lambda: 1000)
+    store = SidecarSubmitNonceStore(
+        tmp_path / "nonces.sqlite", skew_seconds=300, retention_seconds=600
+    )
+    try:
+        args = ("a" * 32, "b" * 64, "sha256:" + "c" * 64)
+        assert store.consume(*args).outcome == "first"
+        monkeypatch.setattr("raucle.sidecar_nonce_store._now", lambda: 1600)
+        assert store.purge_expired() == 0
+        assert store.consume(*args).outcome == "duplicate"
+        monkeypatch.setattr("raucle.sidecar_nonce_store._now", lambda: 1601)
+        assert store.purge_expired() == 1
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "headers, status",
+    [
+        ([], 400),
+        ([("Content-Length", "-1")], 400),
+        ([("Content-Length", "0")], 400),
+        ([("Content-Length", "1"), ("Content-Length", "1")], 400),
+        ([("Content-Length", "1"), ("Transfer-Encoding", "chunked")], 400),
+        ([("Content-Length", str(16 * 1024 * 1024 + 1))], 413),
+    ],
+)
+def test_submit_framing_refused_before_read(headers, status):
+    from email.message import Message
+    from types import SimpleNamespace
+
+    from raucle.sidecar import _submit_length_guard
+
+    message = Message()
+    for name, value in headers:
+        message[name] = value
+    guard, length = _submit_length_guard(SimpleNamespace(headers=message))
+    assert guard is not None
+    assert guard[0] == status
+    assert length == 0
+
+
+def test_submit_refuses_incomplete_body():
+    from email.message import Message
+    from io import BytesIO
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from raucle.sidecar import _handle_submit
+
+    headers = Message()
+    headers["Content-Length"] = "2"
+    respond = Mock()
+    handler = SimpleNamespace(headers=headers, rfile=BytesIO(b"x"), _respond=respond)
+    _handle_submit(handler, Mock())
+    respond.assert_called_once_with(400, {"error": "invalid_request", "detail": "incomplete body"})
+
+
+@pytest.mark.parametrize("authenticator", ["é" * 64, "a" * 63])
+def test_submit_refuses_invalid_authenticator(authenticator, monkeypatch):
+    from unittest.mock import Mock
+
+    from raucle.sidecar import _submit_header_guards
+
+    monkeypatch.setattr("raucle.sidecar.time.time", lambda: 1000)
+    sidecar = Mock(_skew_seconds=300, _secret=b"test-secret")
+    assert _submit_header_guards(sidecar, "a" * 32, "1000", authenticator, b"") == (
+        401,
+        {"error": "unauthorized", "detail": "handshake mismatch"},
+    )

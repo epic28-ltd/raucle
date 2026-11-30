@@ -152,19 +152,13 @@ def accept_call(
     Steps (fail-closed):
 
     1. Parse the presented token; read its ``key_id``.
-    2. Refuse a request without a nonce: it cannot key the replay store.
-    3. Consume the replay key BEFORE any decision is recorded (an atomic
-       check-and-insert): the first handler of a (token, nonce) proceeds,
-       every later caller is refused, and a nonce consumed for a request
-       whose handling then crashed is NOT re-handled after a restart. The
-       signed ack receipt proves the unique handling.
-    4. Resolve ``key_id`` from the shared registry. Unknown or revoked →
-       REJECT (no gate runs). This is the cross-org trust decision, made
-       with no prior key exchange.
-    5. Build a gate anchored on the resolved key and check the call.
-    6. Emit a signed ack receipt (the responder's own key, also registry-
-       published) stating ACCEPT/REJECT, so the initiator can verify the
-       outcome.
+    2. Refuse missing or malformed nonces.
+    3. Resolve the issuer and check the capability and concrete call.
+       Unknown, revoked or invalid authority never consumes replay storage.
+    4. Before signing ACCEPT, atomically consume the existing replay key.
+       A second acceptance for the same key is refused, including after
+       restart. A crash after consumption does not permit another ACCEPT.
+    5. Emit a signed acknowledgement of the result.
     """
     if replay is None:
         raise ValueError(
@@ -184,11 +178,8 @@ def accept_call(
             request=request,
         )
 
-    # Responder-side replay protection (codex r6), now MANDATORY and durable
-    # (Q10): the consume is an atomic check-and-insert BEFORE any decision is
-    # recorded, and the key binds the issuer key, token, and per-handshake
-    # nonce. A missing/empty nonce is itself a replay risk, so it is refused
-    # unconditionally: it cannot key the store.
+    # Reject missing nonces before authentication; only an authorised
+    # request can claim persistent replay storage.
     if not request.nonce:
         return _ack(
             responder_signer,
@@ -199,35 +190,34 @@ def accept_call(
             request=request,
             token=token,
         )
-    replay_key = f"{token.key_id}:{token.token_id}:{request.nonce}"
-    try:
-        replay_consumed = replay.consume(replay_key)
-    except Exception:
-        # A replay-store outage is a security dependency failure, not a
-        # replay decision. Refuse with a signed, stable fault acknowledgement;
-        # never continue to registry or capability evaluation.
+    if (
+        not isinstance(request.nonce, str)
+        or len(request.nonce) > 128
+        or not request.nonce.isascii()
+        or not request.nonce.isprintable()
+    ):
         return _ack(
             responder_signer,
             responder_id,
             accepted=False,
-            reason="replay store unavailable (fail-closed)",
+            reason="invalid request nonce",
             initiator_key_id=token.key_id,
             request=request,
             token=token,
         )
-    if not replay_consumed:
-        return _ack(
-            responder_signer,
-            responder_id,
-            accepted=False,
-            reason="replayed request (this (token, nonce) was already handled)",
-            initiator_key_id=token.key_id,
-            request=request,
-            token=token,
-        )
-
     key_id = token.key_id
-    record = registry.resolve(key_id)  # fail-closed: None for unknown
+    try:
+        record = registry.resolve(key_id)
+    except Exception:
+        return _ack(
+            responder_signer,
+            responder_id,
+            accepted=False,
+            reason="trust registry unavailable (fail-closed)",
+            initiator_key_id=key_id,
+            request=request,
+            token=token,
+        )
     if record is None or record.revoked:
         revoked = record is not None and record.revoked
         reason = (
@@ -266,6 +256,18 @@ def accept_call(
     decision: GateDecision = gate.check(
         token, tool=request.tool, args=request.args, agent_id=request.caller_agent_id
     )
+    if decision.allowed:
+        refusal = _consume_authorised_replay(request, token, replay)
+        if refusal is not None:
+            return _ack(
+                responder_signer,
+                responder_id,
+                accepted=False,
+                reason=refusal,
+                initiator_key_id=key_id,
+                request=request,
+                token=token,
+            )
     return _ack(
         responder_signer,
         responder_id,
@@ -275,6 +277,23 @@ def accept_call(
         request=request,
         token=token,
     )
+
+
+def _consume_authorised_replay(
+    request: HandshakeRequest, token: Capability, replay: ReplayStore
+) -> str | None:
+    """Claim an authenticated, authorised request before signing ACCEPT.
+
+    Keep the v1 key format so previously consumed nonces remain effective.
+    """
+    replay_key = f"{token.key_id}:{token.token_id}:{request.nonce}"
+    try:
+        consumed = replay.consume(replay_key)
+    except Exception:
+        return "replay store unavailable (fail-closed)"
+    if consumed is not True:
+        return "replayed request (this (token, nonce) was already handled)"
+    return None
 
 
 def _ack(
@@ -425,7 +444,10 @@ def verify_ack(
         )
 
     responder_key_id = body.get("responder_key_id", "")
-    record = registry.resolve(responder_key_id)  # fail-closed
+    try:
+        record = registry.resolve(responder_key_id)
+    except Exception:
+        return False, "trust registry unavailable (fail-closed)"
     if record is None or record.revoked:
         why = "revoked" if (record is not None and record.revoked) else "unknown"
         return False, f"responder key_id {responder_key_id} is {why} in the registry"

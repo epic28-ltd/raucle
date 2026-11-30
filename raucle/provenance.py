@@ -236,6 +236,14 @@ def _b64url_decode(data: str) -> bytes:
     return base64.urlsafe_b64decode(data + padding)
 
 
+def _require_canonical_b64url(segment: str) -> None:
+    """Reject alternate encodings of the same compact JWS bytes."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", segment) or len(segment) % 4 == 1:
+        raise ValueError("noncanonical base64url JWS segment")
+    if _b64url_encode(_b64url_decode(segment)) != segment:
+        raise ValueError("noncanonical base64url JWS segment")
+
+
 #: Portable integer range for v1 signed/hashed material. JavaScript numbers are
 #: IEEE-754 doubles, so the TS reference can only represent integers exactly up
 #: to 2^53-1; Go/Rust/C# use 64-bit ints. To guarantee a value round-trips
@@ -1085,6 +1093,8 @@ class ProvenanceReceipt:
         published test vectors and the cross-language conformance path
         (which reconstructs receipts from a payload-only stub header).
         """
+        if not isinstance(jws, str):
+            raise ValueError("JWS must be a string")
         if len(jws) > cls.MAX_JWS_BYTES:
             raise ValueError(f"JWS too large: {len(jws)} bytes > {cls.MAX_JWS_BYTES} cap")
         try:
@@ -1107,12 +1117,17 @@ class ProvenanceReceipt:
                 f"malformed JWS — expected three or four dot-separated segments, got {len(parts)}"
             )
 
+        if strict:
+            for segment in parts:
+                _require_canonical_b64url(segment)
         payload_bytes = _b64url_decode(payload_b64)
         if len(payload_bytes) > cls.MAX_PAYLOAD_BYTES:
             raise ValueError(
                 f"JWS payload too large: {len(payload_bytes)} bytes > {cls.MAX_PAYLOAD_BYTES} cap"
             )
         payload = json.loads(payload_bytes, object_pairs_hook=_reject_duplicate_keys)
+        if not isinstance(payload, dict):
+            raise ValueError("JWS payload must be a JSON object")
 
         if strict:
             cls._enforce_strict_payload(header_b64, payload, payload_bytes)
@@ -1226,6 +1241,8 @@ class ProvenanceReceipt:
             raise ValueError("JOSE header missing required 'crit' parameter")
         if not isinstance(crit, list) or not all(isinstance(c, str) for c in crit):
             raise ValueError("JOSE header 'crit' must be a list of strings")
+        if len(crit) != len(set(crit)):
+            raise ValueError("JOSE header 'crit' must not contain duplicate parameters")
         understood = set(_UNDERSTOOD_CRIT)
         if header.get(_PQ1_PROFILE) == _PQ1_ALG:
             understood |= {_PQ1_PROFILE}
@@ -2025,7 +2042,7 @@ class ProvenanceVerifier:
             if extra:
                 raise ValueError(f"unknown envelope field(s): {sorted(extra)}")
             return raw
-        except (ValueError, KeyError) as exc:
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
             report.errors.append(f"line {line_no}: malformed record: {exc}")
             report.valid = False
             return None

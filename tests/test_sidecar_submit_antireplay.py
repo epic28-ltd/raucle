@@ -249,7 +249,9 @@ class TestSubmitNonceStore:
         store.consume("f" * 32, hashlib.sha256(b"one").hexdigest(), HASH_A)
         with pytest.raises(ValueError, match="must not be forgotten silently"):
             store.purge_expired()
-        assert store.purge_expired(older_than_seconds=0) == 1
+        with pytest.raises(ValueError, match="cannot shorten"):
+            store.purge_expired(older_than_seconds=0)
+        assert store.purge_expired(older_than_seconds=600) == 0
         store.close()
 
 

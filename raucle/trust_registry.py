@@ -379,7 +379,13 @@ class TrustRegistry:
         canon = _canon_issuer(issuer)
         if not canon:
             raise ValueError("issuer name must be non-empty")
-        for kid, rec in self._fold().items():
+        if metadata and "algorithm" in metadata:
+            raise ValueError("algorithm is reserved for PQ key registration")
+        records = self._fold()
+        previous = records.get(key_id)
+        if previous is not None and previous.issuer != issuer:
+            raise ValueError("registered key cannot be reassigned to a different issuer")
+        for kid, rec in records.items():
             if rec.revoked or rec.retired:
                 # Revoked keys are cut; retired keys ended their tenure by
                 # rotation (X3 slice 3). Neither holds the issuer name, and
@@ -562,6 +568,7 @@ class TrustRegistry:
     def _verify_chain_entries(self) -> None:
         """Verify the hash chain: each entry's index, prev_hash, and hash."""
         prev = _GENESIS
+        classical_issuers: dict[str, str] = {}
         for i, e in enumerate(self._entries):
             if e.get("index") != i:
                 raise RegistryIntegrityError(f"entry {i}: index mismatch")
@@ -584,6 +591,13 @@ class TrustRegistry:
                     raise RegistryIntegrityError(
                         f"entry {i}: key_id does not match SHA-256 of its public key"
                     )
+                key_id = e["key_id"]
+                issuer = e.get("issuer", "")
+                if key_id in classical_issuers and classical_issuers[key_id] != issuer:
+                    raise RegistryIntegrityError(f"entry {i}: registered key issuer reassignment")
+                classical_issuers[key_id] = issuer
+                if "algorithm" in (e.get("metadata") or {}):
+                    raise RegistryIntegrityError(f"entry {i}: reserved classical key metadata")
             prev = e["hash"]
 
     def _check_issuer_uniqueness(self) -> None:

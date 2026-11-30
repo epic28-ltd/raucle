@@ -3514,8 +3514,8 @@ class RaucleGateway:
         """Admission verdict for one agent at the gate (P1.4c).
 
         Fail-closed: admission off (unconfigured) admits only in the
-        legacy posture where the hook is not configured at all - once
-        ``admission_enforce`` and a registry file are both set, an agent
+        legacy posture where enforcement is disabled. When enforcement
+        is enabled, missing registry or trust-key configuration denies. An agent
         with no descriptor, an unverified descriptor or a retired
         descriptor is refused. Verification itself delegates to
         :func:`raucle.admission.admission_check` over the agent's latest
@@ -3524,8 +3524,12 @@ class RaucleGateway:
         from raucle.admission import AdmissionVerdict, admission_check
         from raucle.agent_registry import AgentRegistry
 
-        if not (self.config.admission_enforce and self.config.agent_registry_file):
+        if not self.config.admission_enforce:
             return AdmissionVerdict(allowed=True, reason="admission hook not configured")
+        if not self.config.agent_registry_file:
+            return AdmissionVerdict(allowed=False, reason="admission registry not configured")
+        if not self.config.agent_registry_public_key:
+            return AdmissionVerdict(allowed=False, reason="admission trust key not configured")
         reg = AgentRegistry(path=self.config.agent_registry_file)
         descriptor = reg.resolve(agent_id)
         if descriptor is None:
