@@ -141,3 +141,14 @@ def test_admin_gate_auth_change_reports_restart(tmp_path):
     response = client.put("/api/config", headers=_hdr(), json={"gate_auth": "token"})
     assert response.status_code == 200
     assert response.json()["restart_needed"] is True
+
+
+def test_operator_can_save_ordinary_settings_with_unchanged_signer(tmp_path):
+    client, gateway = _client(tmp_path)
+    response = client.put(
+        "/api/config",
+        headers=_hdr(OPERATOR_KEY),
+        json={"signer_backend": gateway.config.signer_backend, "port": 8091},
+    )
+    assert response.status_code == 200
+    assert gateway.config.port == 8091
