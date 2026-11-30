@@ -33,6 +33,18 @@ post-quantum position to the standard migration frameworks.
   `ProvenanceLogger(..., quantum_mode='strict')`, verification via
   `ProvenanceVerifier(pq_public_keys=...)`, CLI enforcement via
   `raucle provenance verify --require-pq`.
+- **Transparency anchors**: hybrid statements (the `signature`,
+  `pq_key_id`, `pq_signature` record shape) verify their ML-DSA-65
+  component against pinned keys via
+  `verify_transparency_anchor(..., pq_public_keys=..., require_pq=...)`;
+  a stripped, unknown or unverifiable component is the named
+  `TRANSPARENCY-BAD-SIGNATURE` refusal. The hosted log's epoch
+  checkpoints carry the pq1 concatenated signature slot and
+  `verify_log_inclusion` / `verify_log_consistency` verify BOTH
+  components (require_pq strict mode refuses profile-less checkpoints).
+  Emission is the operator side (the transparency service and
+  raucle-cloud); OSS verifies. Anchoring still proves non-equivocation
+  of the head, nothing more.
 - **Audit chains**: `HashChainSink(signer=HybridRecordSigner(...))` signs
   checkpoints AND the chain header with both keys; `AuditVerifier` verifies
   both, with `require_pq=True` for strict deployments (answers field-stripping).
@@ -58,6 +70,7 @@ post-quantum position to the standard migration frameworks.
 | Surface | Status | Target |
 |---|---|---|
 | Provenance receipts | **Hybrid shipped (pq1)** | Default-on in a future release as ML-DSA support matures |
+| Transparency anchors (SCITT statement + log epoch checkpoints) | **Hybrid shipped, verify side** (statement ML-DSA-65 component verifies against pinned `pq_public_keys`; epoch checkpoints verify both signature components; `require_pq` strict mode; component stripping is the named refusal) | Statement emission and operator signers (raucle-cloud) |
 | Audit checkpoints + chain headers | **Hybrid shipped** (HybridRecordSigner; both signatures verified; require_pq strict mode) | Operator tooling |
 | Trust registry | **Hybrid shipped** (dual-key publish/resolve; hybrid operator signatures; issuer PQ keys coexist with classical by design) | Registry sync protocols |
 | Capability tokens | **Hybrid shipped** (issuer pq_private; mint(quantum=True); gate verifies both, fail-closed) | Policy DSL emission |
