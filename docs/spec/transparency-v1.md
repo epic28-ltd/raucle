@@ -54,6 +54,9 @@ file — anchoring is read-only over the chain bytes.
 - `SELF-SIGNED-ONLY` — no transparency statement is available: the chain
   stands on its own signatures and no non-equivocation guarantee for the
   head has been established.
+- `TRANSPARENCY-BAD-SIGNATURE`: the statement's declared hybrid
+  (ML-DSA-65) component cannot be fully verified; never presented as
+  anchored. (See the hybrid statement section below.)
 
 ## The offline verifier-side check
 
@@ -67,6 +70,32 @@ compares it against a cached or fetched signed statement:
   (`signature`, `signatures` or `cose`). Full COSE verification against
   a transparency root is verifier wiring for a follow-up; an absent
   signature path can never count as anchored.
+
+### The hybrid statement (raucle/pq1)
+
+Additive, opt-in: a hybrid statement follows the audit checkpoint record
+shape and carries, next to its classical signature element, a
+`pq_key_id` (the service's 16-hex ML-DSA-65 key id) and a
+`pq_signature` (standard base64, exactly 3309 bytes). Both components
+are over the same canonical statement bytes (`raucle.audit`'s
+`_canonical_json` of the statement object, minus the signature fields).
+
+- Verification needs the service's ML-DSA-65 keys pinned as
+  `pq_public_keys` (`pq_key_id -> PEM`, mirroring
+  `ProvenanceVerifier`). The ML-DSA-65 component must decode, length
+  and verify (the derived id must equal `pq_key_id`); unknown key ids,
+  missing keys, stripped components and tampered signatures give the
+  named `TRANSPARENCY-BAD-SIGNATURE` status.
+- `require_pq=True` refuses a classical-only statement (no PQ
+  component): a strict verifier accepts only statements whose
+  ML-DSA-65 component is present and verifies.
+- A runtime without ML-DSA raises `PQUnavailable` when a hybrid
+  component must be verified, never a classical pass. Classical
+  statements (no PQ fields) verify exactly as before: no breaking
+  change, hybrid emission stays opt-in for the transparency service.
+- Honest scope: the PQ leg is cryptographically verified today; the
+  classical statement component remains the v1 presence check (full
+  COSE verification against a transparency root stays the follow-up).
 
 The check is **optional and OFF by default**: callers that never invoke
 it keep the plain self-signed verification story. When the transparency
