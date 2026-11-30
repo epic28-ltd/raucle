@@ -1,0 +1,1 @@
+- Policy regression reports missing package metadata as a dependency error and refuses unavailable report destinations with a named CLI error.
