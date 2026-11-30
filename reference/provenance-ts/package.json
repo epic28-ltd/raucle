@@ -25,12 +25,16 @@
     "prompt-injection",
     "jws",
     "ed25519",
-    "audit"
+    "audit",
+    "post-quantum",
+    "ml-dsa",
+    "fips-204"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=20.19.0"
   },
   "devDependencies": {
+    "@noble/curves": "^2.4.0",
     "@types/node": "^25.9.1",
     "tsx": "^4.7.0",
     "typescript": "^5.4.0"
@@ -46,5 +50,8 @@
   },
   "publishConfig": {
     "access": "public"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "^0.7.1"
   }
 }
