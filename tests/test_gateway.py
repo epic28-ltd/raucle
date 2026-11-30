@@ -400,6 +400,52 @@ policies:
         assert receipt.receipt_hash == result["receipt_id"]
         assert receipt.ruleset_hash == original_hash
 
+    def test_denied_call_preserves_approval_and_denial_reason(
+        self, gateway_with_policies, monkeypatch
+    ):
+        from raucle.capability import GateDecision
+
+        gateway = gateway_with_policies
+        tool, agent_id = "lookup_balance", "agent:svc"
+        args = {"account": "ACC-001"}
+        approval = gateway._approvals.create_request(
+            tool=tool, agent_id=agent_id, args=args, reason="review", trace_id=""
+        )
+        gateway._approvals.decide(approval.request_id, approved=True, approver="operator")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                gateway._gate,
+                "check",
+                lambda *args, **kwargs: GateDecision(False, "policy denied", attributable=True),
+            )
+            denied = gateway.check_tool_call(
+                tool, args, agent_id=agent_id, approval_id=approval.request_id
+            )
+        assert denied["decision"] == "deny"
+        assert denied["reason"] == "policy denied"
+        assert "approval_id" not in denied
+        assert denied["receipt_id"]
+        assert approval.status == "approved"
+
+        allowed = gateway.check_tool_call(
+            tool, args, agent_id=agent_id, approval_id=approval.request_id
+        )
+        assert allowed["decision"] == "allow"
+        assert allowed["approval_id"] == approval.request_id
+        assert approval.status == "consumed"
+
+    def test_unknown_approval_cannot_satisfy_escalation(self, gateway_with_policies):
+        result = gateway_with_policies.check_tool_call(
+            "transfer_money",
+            {"from_account": "ACC-001", "to_account": "ACC-002", "amount": 7500},
+            agent_id="agent:pay",
+            approval_id="unknown-approval",
+        )
+        assert result["decision"] == "deny"
+        assert result["reason"].startswith("approval refused:")
+        assert "approval_id" not in result
+
     def test_expired_token_signer_failure_denies_without_stale_token(
         self, gateway_with_policies, monkeypatch
     ):
