@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "raucle"
 version = "0.23.9"
-description = "Open-source verifiable agent accountability — cryptographic capability receipts and formal proofs for LLM agent activity"
+description = "Verifiable agent accountability: hybrid post-quantum capability receipts (Ed25519 + ML-DSA-65) and formal proofs for LLM agent activity, with offline and cross-org verification"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
@@ -24,6 +24,10 @@ keywords = [
     "ai-safety",
     "llm",
     "prompt-injection",
+    "post-quantum",
+    "ml-dsa",
+    "fips-204",
+    "crypto-agility",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
