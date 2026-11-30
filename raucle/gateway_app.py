@@ -3039,6 +3039,10 @@ def _apply_config_update(
     in-memory config back when an evidence path fails validation, then
     persists to YAML and reports change/restart status.
     """
+    trust_fields = {"gate_auth", "health_check_token", "signer_backend", "kms_key_id", "kms_region"}
+    if user.role != "admin" and trust_fields.intersection(updates):
+        raise HTTPException(403, "changing trust-posture configuration requires the admin role")
+
     touched = [f for f in EVIDENCE_PATH_FIELDS if f in updates]
     if "gate_auth" in updates and updates["gate_auth"] not in ("off", "apikey", "token"):
         raise HTTPException(400, "gate_auth must be one of: off, apikey, token")
@@ -3082,7 +3086,16 @@ def _apply_config_update(
     _apply_runtime_siem(gateway, changed)
 
     restart_needed = any(
-        f in changed for f in ("host", "port", "admin_port", "signer_backend", "kms_key_id")
+        f in changed
+        for f in (
+            "host",
+            "port",
+            "admin_port",
+            "gate_auth",
+            "signer_backend",
+            "kms_key_id",
+            "kms_region",
+        )
     )
     return {
         "status": "ok",

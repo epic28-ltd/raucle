@@ -807,3 +807,11 @@ def test_cli_errors_are_clean_not_tracebacks(capsys):
     assert rc == 1
     assert "Traceback" not in (out.out + out.err)
     assert "error:" in out.err.lower()
+
+
+def test_attenuation_inherits_omitted_intent_limits():
+    issuer = _issuer()
+    limits = {"tools": ["t"], "constraints": {"max_value": {"amount": 50}}}
+    parent = issuer.mint(agent_id="agent:x", tool="t", intent={"statement": "parent", **limits})
+    child = issuer.attenuate(parent, intent={"statement": "child"})
+    assert child.intent == {"statement": "child", **limits}

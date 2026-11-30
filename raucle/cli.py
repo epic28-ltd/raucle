@@ -259,6 +259,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Transparent URL-switch gate proxy: receipt-minting drop-in",
     )
     urlgate_p.add_argument(
+        "--i-know-this-is-public", action="store_true", help="allow non-loopback bind"
+    )
+    urlgate_p.add_argument(
         "--listen",
         default="127.0.0.1:8095",
         help="host:port to bind (default: 127.0.0.1:8095; loopback-only posture)",
@@ -1492,12 +1495,15 @@ def _cmd_urlgate(args: argparse.Namespace) -> int:
     def _abs(p: str) -> str:
         return p if not p or os.path.isabs(p) else str(cwd / p)
 
-    from raucle.urlgate import UrlGateConfig
+    from raucle.urlgate import UrlGateConfig, parse_listen
 
+    host, port = parse_listen(
+        args.listen, allow_public=getattr(args, "i_know_this_is_public", False)
+    )
     cfg = UrlGateConfig(
         upstream=args.upstream,
-        listen_host=args.listen.rsplit(":", 1)[0],
-        listen_port=int(args.listen.rsplit(":", 1)[1]),
+        listen_host=host,
+        listen_port=port,
         policy_file=_abs(args.policy),
         receipt_store=_abs(args.receipts),
         receipt_store_dir=_abs(args.receipts_dir),

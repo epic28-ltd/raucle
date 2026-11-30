@@ -1,0 +1,3 @@
+- Restrict agent authentication and signing configuration changes to administrators and report when a restart is required.
+- Require an exact signed digest for deployment artefacts and preserve inherited authority bounds in capability delegation.
+- Require consent for non-loopback URLGate CLI binds, scope feed revocations to their signing identity, and reject unsupported MCP scan inputs.

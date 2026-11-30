@@ -1274,20 +1274,23 @@ def _narrow_intent(parent: Capability, intent: dict[str, Any] | None) -> dict[st
     or a strict narrowing of it - inherited when not supplied, tools a
     subset, constraints merged-tighter. A delegated authority can never
     widen the approved purpose."""
-    child_intent = intent if intent is not None else parent.intent
-    if intent is None or parent.intent is None:
-        return child_intent
+    if intent is None:
+        return parent.intent
+    if parent.intent is None:
+        return intent
+    child_intent = dict(intent)
     parent_tools = parent.intent.get("tools")
-    if (
-        parent_tools is not None
-        and intent.get("tools") is not None
-        and not set(intent["tools"]) <= set(parent_tools)
-    ):
-        raise ValueError("attenuation widened intent.tools beyond the parent's scope")
-    if parent.intent.get("constraints") and intent.get("constraints"):
-        narrowed = _merge_narrowing(parent.intent["constraints"], intent["constraints"])
-        _assert_narrowing(parent.intent["constraints"], narrowed)
-        child_intent = {**intent, "constraints": narrowed}
+    child_tools = intent.get("tools")
+    if parent_tools is not None:
+        if child_tools is None:
+            child_intent["tools"] = list(parent_tools)
+        elif not set(child_tools) <= set(parent_tools):
+            raise ValueError("attenuation widened intent.tools beyond the parent's scope")
+    parent_constraints = parent.intent.get("constraints")
+    if parent_constraints:
+        narrowed = _merge_narrowing(parent_constraints, intent.get("constraints") or {})
+        _assert_narrowing(parent_constraints, narrowed)
+        child_intent["constraints"] = narrowed
     return child_intent
 
 
@@ -1326,6 +1329,14 @@ def _attenuation_violation(child: Capability, parent: Capability) -> str | None:
         return "child token outlives its parent"
     if child.not_before < parent.not_before:
         return "child not_before precedes its parent"
+    if parent.acting_for and child.acting_for != parent.acting_for:
+        return "child acting_for does not match the parent's"
+    try:
+        narrowed_intent = _narrow_intent(parent, child.intent)
+    except ValueError as exc:
+        return f"child intent broadens the parent: {exc}"
+    if narrowed_intent != child.intent:
+        return "child intent is not a narrowing of the parent's"
     try:
         merged = _merge_narrowing(parent.constraints, child.constraints)
     except ValueError as exc:
