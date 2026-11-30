@@ -4063,13 +4063,10 @@ class RaucleGateway:
             decision = self._check_eqr_narrowed(
                 eqr_narrowed_token, token, tool, actual_agent_id, args
             )
-        # An approval can satisfy escalation, but cannot override a denial.
-        # Consume the matching grant atomically only on the allow path.
-        result["decision"], result["reason"] = self._apply_decision(
-            decision, matched_rule, args, approval_satisfied=bool(approval_id)
-        )
+        # A denied gate decision cannot use an approval. If the gate allows
+        # the call, only a validated and consumed approval can satisfy escalation.
         consumed_approval, approval_error = self._consume_call_approval(
-            approval_id if result["decision"] == "allow" else "",
+            approval_id if decision.allowed else "",
             tool=tool,
             agent_id=actual_agent_id,
             args=args,
@@ -4078,6 +4075,9 @@ class RaucleGateway:
             return self._deny_result(
                 result, f"approval refused: {approval_error}", start, siem=False
             )
+        result["decision"], result["reason"] = self._apply_decision(
+            decision, matched_rule, args, approval_satisfied=consumed_approval is not None
+        )
         if consumed_approval is not None:
             result["reason"] = (
                 f"approved by {consumed_approval.approver} via {consumed_approval.request_id}"

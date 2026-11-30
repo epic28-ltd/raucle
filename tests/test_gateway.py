@@ -435,6 +435,17 @@ policies:
         assert allowed["approval_id"] == approval.request_id
         assert approval.status == "consumed"
 
+    def test_unknown_approval_cannot_satisfy_escalation(self, gateway_with_policies):
+        result = gateway_with_policies.check_tool_call(
+            "transfer_money",
+            {"from_account": "ACC-001", "to_account": "ACC-002", "amount": 7500},
+            agent_id="agent:pay",
+            approval_id="unknown-approval",
+        )
+        assert result["decision"] == "deny"
+        assert result["reason"].startswith("approval refused:")
+        assert not result.get("approval_id")
+
     def test_expired_token_signer_failure_denies_without_stale_token(
         self, gateway_with_policies, monkeypatch
     ):
