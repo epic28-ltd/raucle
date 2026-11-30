@@ -711,3 +711,78 @@ def test_replay_store_does_not_misclassify_storage_constraint_as_replay(tmp_path
     assert store.consume("issuer:token:nonce") is True
     assert store.consume("issuer:token:nonce") is False
     store.close()
+
+
+@pytest.mark.parametrize("retention", [0, -1, True, 1.5, "60"])
+def test_replay_store_rejects_invalid_retention(tmp_path, retention):
+    from raucle.replay_store import SqliteReplayStore
+
+    with pytest.raises(ValueError, match="retention_seconds"):
+        SqliteReplayStore(tmp_path / "replay.sqlite3", retention_seconds=retention)
+
+
+@pytest.mark.parametrize("cutoff", [0, -1, True, 1.5, 59])
+def test_replay_store_purge_cannot_shorten_retention(tmp_path, cutoff):
+    from raucle.replay_store import SqliteReplayStore
+
+    store = SqliteReplayStore(tmp_path / "replay.sqlite3", retention_seconds=60)
+    try:
+        assert store.consume("key")
+        with pytest.raises(ValueError):
+            store.purge_expired(older_than_seconds=cutoff)
+        assert not store.consume("key")
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("nonce", [123, "a" * 129, "line\nfeed", "\u00e9"])
+def test_malformed_nonce_never_consumes_replay(two_orgs, nonce):
+    reg, _iss_a, resp_b, token = two_orgs
+
+    class NoConsume:
+        def consume(self, _key):
+            pytest.fail("malformed nonce must not consume replay storage")
+
+    req = build_request(token, tool="transfer_funds", args={"to": "acct:b-co", "amount": 50})
+    req.nonce = nonce
+    result = accept_call(
+        req, registry=reg, responder_signer=resp_b, responder_id="org-b.gateway", replay=NoConsume()
+    )
+    assert not result.accepted
+    assert result.reason == "invalid request nonce"
+
+
+def test_invalid_signature_cannot_burn_legitimate_nonce(two_orgs, replay_store):
+    reg, _iss_a, resp_b, token = two_orgs
+    req = build_request(
+        token, tool="transfer_funds", args={"to": "acct:b-co", "amount": 50}, nonce="legitimate"
+    )
+    forged = HandshakeRequest.from_dict(req.to_dict())
+    forged.capability_token = dict(req.capability_token)
+    forged.capability_token["signature"] = "invalid"
+    kwargs = dict(
+        registry=reg, responder_signer=resp_b, responder_id="org-b.gateway", replay=replay_store
+    )
+    assert not accept_call(forged, **kwargs).accepted
+    assert accept_call(req, **kwargs).accepted
+    assert not accept_call(req, **kwargs).accepted
+
+
+def test_registry_outage_refuses_handshake_and_ack(two_orgs, replay_store, monkeypatch):
+    reg, _iss_a, resp_b, token = two_orgs
+    req = build_request(token, tool="transfer_funds", args={"to": "acct:b-co", "amount": 50})
+
+    def broken(_key):
+        raise OSError("registry unavailable")
+
+    monkeypatch.setattr(reg, "resolve", broken)
+    result = accept_call(
+        req,
+        registry=reg,
+        responder_signer=resp_b,
+        responder_id="org-b.gateway",
+        replay=replay_store,
+    )
+    assert not result.accepted
+    assert result.reason == "trust registry unavailable (fail-closed)"
+    assert not verify_ack(result.ack_receipt, registry=reg, expected_request=req)[0]

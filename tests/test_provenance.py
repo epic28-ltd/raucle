@@ -670,3 +670,43 @@ class TestEnvelopeMigration:
         bad.write_text(json.dumps({"receipt_hash": "sha256:x"}) + "\n")
         with pytest.raises(ValueError, match="no 'jws'"):
             migrate_chain_envelope(bad, tmp_path / "out.jsonl", keys)
+
+
+@pytest.mark.parametrize("mutation", ["padding", "ignored_character", "unused_bits"])
+def test_strict_receipt_rejects_signature_encoding_alias(tmp_path, mutation):
+    identity = AgentIdentity.generate(agent_id="agent:encoding")
+    path = tmp_path / "chain.jsonl"
+    with ProvenanceLogger(agent=identity, sink_path=path) as log:
+        log.record_user_input(text="hi")
+    verifier = ProvenanceVerifier(public_keys={identity.key_id: identity.public_key_pem()})
+    assert verifier.verify_chain(path).valid
+    record = json.loads(path.read_text())
+    header, payload, sig = record["jws"].split(".")
+    if mutation == "padding":
+        sig += "=="
+    elif mutation == "ignored_character":
+        sig += "!"
+    else:
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        # Ed25519 is 64 bytes, so the final sextet has four unused bits.
+        sig = sig[:-1] + alphabet[alphabet.index(sig[-1]) + 1]
+    record["jws"] = ".".join((header, payload, sig))
+    record["receipt_hash"] = "sha256:" + hashlib.sha256(record["jws"].encode("ascii")).hexdigest()
+    path.write_text(json.dumps(record) + "\n")
+    report = verifier.verify_chain(path)
+    assert not report.valid
+    assert any("noncanonical base64url" in error for error in report.errors)
+
+
+def test_duplicate_critical_header_markers_refused():
+    with pytest.raises(ValueError, match="duplicate parameters"):
+        ProvenanceReceipt._enforce_crit({"crit": ["raucle/v1", "raucle/v1"]})
+
+
+@pytest.mark.parametrize("jws", [None, 123, [], "e30.W10.YQ"])
+def test_malformed_jws_returns_invalid_report(tmp_path, jws):
+    identity = AgentIdentity.generate(agent_id="agent:malformed")
+    path = tmp_path / "chain.jsonl"
+    path.write_text(json.dumps({"receipt_hash": "sha256:" + "0" * 64, "jws": jws}) + "\n")
+    verifier = ProvenanceVerifier(public_keys={identity.key_id: identity.public_key_pem()})
+    assert not verifier.verify_chain(path).valid

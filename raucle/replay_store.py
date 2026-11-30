@@ -86,6 +86,10 @@ class SqliteReplayStore:
     """
 
     def __init__(self, path: str | Path, *, retention_seconds: int | None = None) -> None:
+        if retention_seconds is not None and (
+            type(retention_seconds) is not int or retention_seconds < 1
+        ):
+            raise ValueError("retention_seconds must be a positive integer")
         self._path = Path(path)
         parent = self._path.parent
         if str(parent):
@@ -161,6 +165,10 @@ class SqliteReplayStore:
                 "purge_expired requires older_than_seconds when the store has no "
                 "retention window; a replay key must not be forgotten silently"
             )
+        if type(cutoff) is not int or cutoff < 1:
+            raise ValueError("older_than_seconds must be a positive integer")
+        if self._retention_seconds is not None and cutoff < self._retention_seconds:
+            raise ValueError("purge cannot shorten the configured replay retention window")
         with self._lock:
             cursor = self._conn.execute(
                 "DELETE FROM replay_nonces WHERE consumed_at <= ?", (_now() - cutoff,)
