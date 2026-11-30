@@ -538,3 +538,68 @@ def test_cli_refuses_unusable_report_destination():
         ]
     )
     assert result == 2
+
+
+def test_missing_package_metadata_is_environment_error(monkeypatch):
+    from importlib import metadata
+
+    version = metadata.version
+
+    def installed_version(name):
+        if name == "cffi":
+            raise metadata.PackageNotFoundError(name)
+        return version(name)
+
+    monkeypatch.setattr(metadata, "version", installed_version)
+    with pytest.raises(RegressionEnvironmentError, match="dependency_unavailable"):
+        run_regression(POLICY_A, SCENARIOS)
+
+
+@pytest.mark.parametrize("directory_destination", [True, False])
+def test_cli_reports_unavailable_output(tmp_path, capsys, directory_destination):
+    output = tmp_path
+    if not directory_destination:
+        blocked_parent = tmp_path / "not-a-directory"
+        blocked_parent.touch()
+        output = blocked_parent / "report.json"
+
+    result = policy_regression.main(
+        ["--policy", "missing.yaml", "--scenarios", "missing.json", "--output", str(output)]
+    )
+    assert result == 2
+    assert "output_unavailable" in capsys.readouterr().err
+
+
+def test_cli_removes_temporary_report_when_replace_fails(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    output = tmp_path / "report.json"
+    output.write_text("previous report", encoding="utf-8")
+    temporary_paths = []
+
+    def reject_replace(source, destination):
+        assert destination == output
+        assert source.is_file()
+        assert json.loads(source.read_text(encoding="utf-8"))["status"] == "error"
+        temporary_paths.append(source)
+        raise OSError("simulated publishing failure")
+
+    monkeypatch.setattr(Path, "replace", reject_replace)
+    result = policy_regression.main(
+        ["--policy", "missing.yaml", "--scenarios", "missing.json", "--output", str(output)]
+    )
+    assert result == 2
+    assert "output_unavailable" in capsys.readouterr().err
+    assert len(temporary_paths) == 1
+    assert not temporary_paths[0].parent.exists()
+    assert output.read_text(encoding="utf-8") == "previous report"
+
+
+def test_report_uses_standard_file_permissions(tmp_path):
+    import stat
+
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text("{}", encoding="utf-8")
+    report = tmp_path / "report.json"
+    policy_regression._write_report(report, {"status": "passed"})
+    assert stat.S_IMODE(report.stat().st_mode) == stat.S_IMODE(baseline.stat().st_mode)
