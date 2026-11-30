@@ -540,9 +540,24 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     pol_seal.add_argument("path", help="The file to seal (policy YAML, registry JSONL)")
     pol_seal.add_argument("--key", required=True, help="Operator Ed25519 private PEM")
+    pol_seal.add_argument(
+        "--pq-key",
+        help="Operator ML-DSA-65 private PEM file; when set the seal sidecar is "
+        "the hybrid (pq1) form carrying the ML-DSA-65 component",
+    )
     pol_verify = pol_sub.add_parser("verify", help="Verify a file's sidecar seal")
     pol_verify.add_argument("path", help="The sealed file")
+    pol_verify.add_argument(
+        "--require-pq",
+        action="store_true",
+        help="Quantum-strict: refuse a seal with no ML-DSA-65 component",
+    )
     pol_verify.add_argument("--pubkey", required=True, help="Operator public PEM")
+    pol_verify.add_argument(
+        "--pq-pubkeys",
+        help="ML-DSA-65 verification PEM paths (OS path separator between several) "
+        "for hybrid (pq1) seals",
+    )
 
     # -- timestamp (G1 time-source anchoring: RFC 3161 + OTS) -----------
     ts_p = subparsers.add_parser("timestamp", help="Time-source anchoring: RFC 3161 TSA tokens")
@@ -792,11 +807,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "--ttl", type=int, default=None, help="Validity in seconds (default: no expiry)"
     )
     pass_issue.add_argument("--out", help="Output passport JSON file (default: stdout)")
+    pass_issue.add_argument(
+        "--issuer-pq-key",
+        help="ML-DSA-65 issuer private key PEM file; when set the passport is "
+        "emitted hybrid (Ed25519 + ML-DSA-65, the raucle/pq1 profile)",
+    )
 
     pass_verify = pass_sub.add_parser("verify", help="Verify a passport against a trust registry")
     pass_verify.add_argument("passport", help="Passport JSON file")
     pass_verify.add_argument(
         "--registry", required=True, help="Trust registry JSONL file or https:// URL"
+    )
+    pass_verify.add_argument(
+        "--require-pq",
+        action="store_true",
+        help="Quantum-strict: refuse a passport with no ML-DSA-65 issuer component",
     )
 
     receipt_p = subparsers.add_parser("verify-receipt", help="Verify a signed JWS verdict receipt")
@@ -1648,11 +1673,44 @@ def _cmd_passport(args: argparse.Namespace) -> int:
 
 
 def _passport_issue(args, _json, ed25519_signer, issue_passport) -> int:
+    from raucle.pq import PQUnavailable
+
     statement = _json.loads(validate_path(args.statement).read_text())
     signer = ed25519_signer.from_pem(validate_path(args.issuer_key).read_bytes())
-    passport = issue_passport(
-        statement, issuer_signer=signer, issuer=args.issuer, ttl_seconds=args.ttl
-    )
+    quantum = False
+    if getattr(args, "issuer_pq_key", None):
+        # pq1 hybrid emission opt-in: wrap the Ed25519 issuer with the
+        # operator's ML-DSA-65 key; a PQ-incapable runtime refuses by name.
+        from raucle.pq import HybridRecordSigner, pq_available, pq_private_key_from_pem
+
+        if not pq_available():
+            print(
+                "error: ML-DSA is unavailable in this runtime; install "
+                "'cryptography>=48' built with AWS-LC (raucle's [pq] extra) "
+                "for hybrid passports",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            pq_private = pq_private_key_from_pem(
+                validate_path(args.issuer_pq_key).read_text(encoding="utf-8")
+            )
+        except (PQUnavailable, OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        signer = HybridRecordSigner(signer, pq_private)
+        quantum = True
+    try:
+        passport = issue_passport(
+            statement,
+            issuer_signer=signer,
+            issuer=args.issuer,
+            ttl_seconds=args.ttl,
+            quantum=quantum,
+        )
+    except (PQUnavailable, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     text = _json.dumps(passport.to_dict(), indent=2)
     if args.out:
         validate_path(args.out, must_exist=False).write_text(text + "\n", encoding="utf-8")
@@ -1663,6 +1721,8 @@ def _passport_issue(args, _json, ed25519_signer, issue_passport) -> int:
 
 
 def _passport_verify(args, agent_passport, verify_passport, trust_registry_cls) -> int:
+    from raucle.pq import PQUnavailable
+
     try:
         reg = _load_registry(args, trust_registry_cls)
     except (ValueError, OSError) as exc:
@@ -1676,10 +1736,21 @@ def _passport_verify(args, agent_passport, verify_passport, trust_registry_cls) 
         # fail-closed shape rule does not reach a file that never parsed).
         print(f"error: cannot load passport {args.passport}: {exc}", file=sys.stderr)
         return 1
-    v = verify_passport(passport.to_dict(), registry=reg)
+    try:
+        v = verify_passport(passport.to_dict(), registry=reg, require_pq=args.require_pq)
+    except PQUnavailable as exc:
+        # Distinct from an INVALID passport: the runtime cannot check a
+        # present hybrid component at all.
+        print(
+            f"error: cannot verify the passport's ML-DSA-65 component (PQUnavailable): {exc}",
+            file=sys.stderr,
+        )
+        return 1
     if v.valid:
         print(f"VALID  {v.agent_id}  (issuer: {v.issuer})")
         print(f"  key_id: {v.key_id}")
+        if passport.issuer_pq_key_id:
+            print(f"  pq_key_id: {passport.issuer_pq_key_id} (hybrid ML-DSA-65 passport)")
         if v.allowed_tools:
             print(f"  allowed tools: {', '.join(v.allowed_tools)}")
         if v.allowed_models:
@@ -1782,20 +1853,39 @@ def _policy_seal(args: argparse.Namespace) -> int:
 
     The signature covers the file's on-disk bytes; the sidecar records
     the digest, the signer's key id and the sealing epoch. Nothing but
-    the sidecar is written.
+    the sidecar is written. With ``--pq-key`` the seal is the pq1 hybrid
+    form: the ML-DSA-65 component joins the sidecar and BOTH signatures
+    cover the same file bytes.
     """
     from raucle.audit import Ed25519Signer
     from raucle.policy_seal import seal_file, seal_path
+    from raucle.pq import HybridRecordSigner, pq_available, pq_private_key_from_pem
 
     try:
-        signer = Ed25519Signer.from_pem(validate_path(args.key).read_bytes())
+        signer: Any = Ed25519Signer.from_pem(validate_path(args.key).read_bytes())
+        if getattr(args, "pq_key", None):
+            if not pq_available():
+                print(
+                    "error: ML-DSA is unavailable in this runtime; install "
+                    "'cryptography>=48' built with AWS-LC (raucle's [pq] extra) "
+                    "for hybrid policy seals",
+                    file=sys.stderr,
+                )
+                return 1
+            pq_private = pq_private_key_from_pem(
+                validate_path(args.pq_key).read_text(encoding="utf-8")
+            )
+            signer = HybridRecordSigner(signer, pq_private)
         record = seal_file(validate_path(args.path), signer)
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+        # PQUnavailable rides RuntimeError: a named refusal, never a traceback.
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(f"sealed: {record.path}")
     print(f"  content_sha256: {record.content_sha256}")
     print(f"  key_id:         {record.key_id}")
+    if record.pq_key_id:
+        print(f"  pq_key_id:      {record.pq_key_id} (hybrid ML-DSA-65 seal)")
     print(f"  sealed_at:      {record.sealed_at}")
     print(f"  sidecar:        {seal_path(record.path)}")
     return 0
@@ -1807,16 +1897,47 @@ def _policy_verify(args: argparse.Namespace) -> int:
     Verification trusts only the operator's public key supplied here:
     the key id derived from it (house convention) must be the key id the
     sidecar records, and the signature must verify over the current
-    bytes.
+    bytes. A pq1 hybrid seal also needs its ML-DSA-65 component: keys
+    from ``--pq-pubkeys`` (one or more PEM paths, OS path separator) and
+    ``--require-pq`` refuses a classical-only seal.
     """
     from raucle.policy_seal import public_key_id, verify_file_seal
+    from raucle.pq import PQUnavailable
 
     try:
         pem = validate_path(args.pubkey).read_bytes()
     except (OSError, ValueError, TypeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    verdict = verify_file_seal(args.path, {public_key_id(pem): pem})
+    pq_keys: dict[str, Any] = {}
+    pq_paths = getattr(args, "pq_pubkeys", None)
+    if pq_paths:
+        from cryptography.hazmat.primitives.asymmetric import mldsa as _mldsa
+
+        from raucle.pq import pq_key_id_from_public_key, pq_public_key_from_pem
+
+        for part in [p.strip() for p in pq_paths.split(os.pathsep) if p.strip()]:
+            try:
+                key = pq_public_key_from_pem(validate_path(part).read_text(encoding="utf-8"))
+            except PQUnavailable as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 1
+            except (OSError, ValueError, TypeError) as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 1
+            if not isinstance(key, _mldsa.MLDSA65PublicKey):
+                print(
+                    f"error: {part} is not an ML-DSA-65 public key PEM",
+                    file=sys.stderr,
+                )
+                return 1
+            pq_keys[pq_key_id_from_public_key(key)] = key
+    verdict = verify_file_seal(
+        args.path,
+        {public_key_id(pem): pem},
+        pq_public_keys=pq_keys or None,
+        require_pq=bool(getattr(args, "require_pq", False)),
+    )
     print(f"seal: {verdict.state} ({args.path})")
     if verdict.reason:
         print(f"  reason: {verdict.reason}")
