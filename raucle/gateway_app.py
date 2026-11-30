@@ -2978,6 +2978,7 @@ def _register_session_routes(
         responses={
             "401": {"description": "MFA required or bad credentials"},
             "403": {"description": "Invalid API key or TOTP"},
+            "429": {"description": "Too many MFA attempts"},
             "503": {"description": "Session limit reached"},
         },
     )

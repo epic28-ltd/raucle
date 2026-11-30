@@ -16,7 +16,13 @@ Reports p50/p99 latency and ceiling throughput (1/mean) per path. Method
 and recorded runs: docs/nfr/x5-performance-bench.md. All numbers come from
 the machine actually running this script — never copied from another run.
 
-Usage: python bench/run_bench.py [--iter N] [--json PATH]
+The optional ``--pq`` mode runs the pq1 receipt bench instead: hybrid
+(ML-DSA-65) vs classical provenance-receipt sign, emit, verify, size and
+store-append legs (docs/spec/provenance/v1/pq1-hybrid.md, method and
+recorded runs: docs/nfr/pq-bench-v1.md). It skips cleanly when the runtime
+has no ML-DSA backend. The default hot-path bench is unchanged by it.
+
+Usage: python bench/run_bench.py [--iter N] [--json PATH] [--pq] [--k1 ...]
 """
 
 from __future__ import annotations
@@ -438,6 +444,238 @@ def k1_main(args: argparse.Namespace) -> None:
     print(f"saved: {out}")
 
 
+# ---------------------------------------------------------------------------
+# pq1 receipt bench (docs/spec/provenance/v1/pq1-hybrid.md, docs/nfr/pq-bench-v1.md)
+# ---------------------------------------------------------------------------
+
+
+def _pq_measure_receipt_size(jws: str) -> dict[str, int]:
+    """Byte sizes of one serialised receipt.
+
+    Reports the raw signature-slot bytes (what the JOSE signature slot
+    decodes to), its base64url wire length, the JOSE header, the whole
+    compact JWS, and the store envelope line (``{receipt_hash, jws}``) the
+    SegmentedReceiptStore append path would write.
+    """
+    from raucle.pq import _b64url_decode
+
+    parts = jws.split(".")
+    return {
+        "signature_slot_raw_bytes": len(_b64url_decode(parts[2])),
+        "signature_slot_b64_chars": len(parts[2]),
+        "jose_header_bytes": len(_b64url_decode(parts[0])),
+        "jws_bytes": len(jws.encode("ascii")),
+        "envelope_line_bytes": len(
+            json.dumps(
+                {"receipt_hash": hashlib.sha256(jws.encode()).hexdigest(), "jws": jws}
+            ).encode("utf-8")
+        ),
+    }
+
+
+def pq1_main(args: argparse.Namespace) -> None:
+    """The pq1 receipt bench: hybrid (ML-DSA-65) vs classical provenance
+    receipts.
+
+    Legs (all against the real production path, no mocks on the measured
+    leg):
+
+    * ``pq_sign_*``         — ProvenanceReceipt.sign on a fixed receipt;
+      Ed25519 alone vs the pq1 hybrid signer
+    * ``pq_emit_*``         — ProvenanceLogger.record_user_input
+      end-to-end (sign + chain-file append + flush), quantum_mode off
+      vs strict
+    * ``pq_verify_*``       — ProvenanceVerifier.verify_chain on a
+      one-receipt chain, classical vs pq1 (fail-closed dual verify)
+    * ``pq_store_append_*`` — SegmentedReceiptStore.append_line on a
+      prebuilt envelope, classical vs hybrid receipt size
+    * ``pq_receipt_size``   — signature slot / JWS / envelope byte
+      sizes, classical vs hybrid
+
+    Skips cleanly (exit 0, a ``skipped`` record in the payload) when the
+    runtime has no ML-DSA backend: the hybrid legs need the ``[pq]``
+    extra (cryptography>=48 wheels bundle AWS-LC). The default hot-path
+    bench is unaffected; the recorded classical numbers above keep their
+    semantics.
+    """
+    import cryptography
+
+    from raucle.pq import (
+        ED25519_SIG_LEN,
+        ML_DSA_65_SIG_LEN,
+        _b64url_decode,
+        pq_available,
+        pq_generate,
+        pq_public_key_pem,
+    )
+    from raucle.provenance import (
+        AgentIdentity,
+        Operation,
+        ProvenanceLogger,
+        ProvenanceReceipt,
+        ProvenanceVerifier,
+        hash_text,
+    )
+
+    if not pq_available():
+        print(
+            json.dumps(
+                {
+                    "bench": "pq1-receipt-bench",
+                    "skipped": "ML-DSA-65 unavailable in this runtime; install the [pq] extra "
+                    "(cryptography>=48 with the AWS-LC backend) and re-run",
+                },
+                indent=2,
+            )
+        )
+        return
+
+    n = args.iter
+    base = REPO / "bench" / ".tmp" / ("pq1-" + uuid.uuid4().hex[:8])
+    base.mkdir(parents=True, exist_ok=True)
+
+    # One real identity, one real ML-DSA-65 key (same pattern a strict-mode
+    # deployment uses: the agent's Ed25519 identity upgraded to hybrid).
+    ident = AgentIdentity.generate(agent_id="agent:bench")
+    pq_private, pq_public, pq_key_id = pq_generate()
+    logger_hybrid = ProvenanceLogger(
+        agent=ident,
+        sink_path=base / "emit-hybrid.jsonl",
+        quantum_mode="strict",
+        pq_private_key=pq_private,
+    )
+    logger_classical = ProvenanceLogger(agent=ident, sink_path=base / "emit-classical.jsonl")
+    hybrid_signer = logger_hybrid._hybrid  # noqa: SLF001 - the exact signer object the strict emit path uses
+
+    # Sign-only leg fixture: one prebuilt receipt, re-signed per call
+    # (the same fixed-fixture convention as the classical legs).
+    pq_receipt = ProvenanceReceipt(
+        agent_id=ident.agent_id,
+        agent_key_id=ident.key_id,
+        operation=Operation.USER_INPUT,
+        parents=[],
+        input_hash=hash_text("pq1 bench sign fixture"),
+        taint=["external_user"],
+        issued_at=int(dt.datetime.now(dt.timezone.utc).timestamp()),
+    )
+
+    def sign_classical() -> None:
+        pq_receipt.sign(ident)
+
+    def sign_hybrid() -> None:
+        pq_receipt.sign(ident, hybrid=hybrid_signer)
+
+    def emit_classical() -> None:
+        logger_classical.record_user_input(text=f"bench-classical-{uuid.uuid4().hex}")
+
+    def emit_hybrid() -> None:
+        logger_hybrid.record_user_input(text=f"bench-hybrid-{uuid.uuid4().hex}")
+
+    # Verify-leg fixtures: two one-receipt chains (same shape, only the
+    # signing profile differs), each verified clean BEFORE it is timed.
+    verify_classical_chain = base / "verify-classical.jsonl"
+    vlogger = ProvenanceLogger(agent=ident, sink_path=verify_classical_chain)
+    vlogger.record_user_input(text="pq1 bench single-receipt classical fixture")
+    vlogger.close()
+    verify_hybrid_chain = base / "verify-hybrid.jsonl"
+    vlogger_h = ProvenanceLogger(
+        agent=ident,
+        sink_path=verify_hybrid_chain,
+        quantum_mode="strict",
+        pq_private_key=pq_private,
+    )
+    vlogger_h.record_user_input(text="pq1 bench single-receipt hybrid fixture")
+    vlogger_h.close()
+
+    verifier_classical = ProvenanceVerifier(public_keys={ident.key_id: ident.public_key_pem()})
+    verifier_hybrid = ProvenanceVerifier(
+        public_keys={ident.key_id: ident.public_key_pem()},
+        pq_public_keys={pq_key_id: pq_public_key_pem(pq_public)},
+    )
+    report_c = verifier_classical.verify_chain(verify_classical_chain)
+    report_h = verifier_hybrid.verify_chain(verify_hybrid_chain)
+    if not (report_c.valid and report_h.valid):
+        logger_classical.close()
+        logger_hybrid.close()
+        raise SystemExit(
+            f"pq1 bench: fixture chains must verify before timing "
+            f"(classical: {report_c.errors}, hybrid: {report_h.errors})"
+        )
+
+    # Size fixtures: the first receipt of each single-receipt chain.
+    with open(verify_classical_chain, encoding="utf-8") as fh:
+        classical_jws = json.loads(fh.readline())["jws"]
+    with open(verify_hybrid_chain, encoding="utf-8") as fh:
+        hybrid_jws = json.loads(fh.readline())["jws"]
+    c_header = json.loads(_b64url_decode(classical_jws.split(".")[0]))
+    h_header = json.loads(_b64url_decode(hybrid_jws.split(".")[0]))
+    if h_header.get("raucle/pq1") != "ml-dsa-65" or "raucle/pq1" in c_header:
+        logger_classical.close()
+        logger_hybrid.close()
+        raise SystemExit("pq1 bench: emitted receipts are not the expected signature profiles")
+    size: dict[str, Any] = {
+        "constants": {
+            "ed25519_signature_bytes": ED25519_SIG_LEN,
+            "ml_dsa_65_signature_bytes": ML_DSA_65_SIG_LEN,
+        },
+        "classical": _pq_measure_receipt_size(classical_jws),
+        "hybrid": _pq_measure_receipt_size(hybrid_jws),
+    }
+    size["signature_slot_bytes_ratio"] = round(
+        size["hybrid"]["signature_slot_raw_bytes"] / size["classical"]["signature_slot_raw_bytes"],
+        1,
+    )
+    size["envelope_line_bytes_ratio"] = round(
+        size["hybrid"]["envelope_line_bytes"] / size["classical"]["envelope_line_bytes"], 2
+    )
+
+    # Store-append legs: SegmentedReceiptStore.append_line on prebuilt,
+    # pre-serialised envelopes; the only difference between the legs is
+    # the receipt's size on the write path.
+    store = SegmentedReceiptStore(base / "store")
+
+    def _store_line(jws: str) -> str:
+        return json.dumps({"receipt_hash": hashlib.sha256(jws.encode()).hexdigest(), "jws": jws})
+
+    classical_line = _store_line(classical_jws)
+    hybrid_line = _store_line(hybrid_jws)
+
+    def store_append_classical() -> None:
+        store.append_line(classical_line)
+
+    def store_append_hybrid() -> None:
+        store.append_line(hybrid_line)
+
+    results: dict[str, Any] = {}
+    results["pq_sign_classical"] = timed(sign_classical, iters=n)
+    results["pq_sign_hybrid"] = timed(sign_hybrid, iters=n)
+    results["pq_emit_classical"] = timed(emit_classical, iters=n)
+    results["pq_emit_hybrid"] = timed(emit_hybrid, iters=n)
+    results["pq_verify_classical"] = timed(
+        verifier_classical.verify_chain, verify_classical_chain, iters=n
+    )
+    results["pq_verify_hybrid"] = timed(verifier_hybrid.verify_chain, verify_hybrid_chain, iters=n)
+    results["pq_store_append_classical"] = timed(store_append_classical, iters=n)
+    results["pq_store_append_hybrid"] = timed(store_append_hybrid, iters=n)
+    results["pq_receipt_size"] = size
+
+    logger_classical.close()
+    logger_hybrid.close()
+
+    env = {
+        "python_path": sys.executable,
+        "iterations_per_path": n,
+        "cryptography_version": cryptography.__version__,
+        "pq_profile": "raucle/pq1 ml-dsa-65 (FIPS 204) + Ed25519, AND semantics",
+    }
+    payload = {"bench": "pq1-receipt-bench", "env": env, "results": results}
+    print(json.dumps(payload, indent=2))
+    out = REPO / args.json
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, indent=2))
+    print(f"saved: {out}")
+
+
 def percentile(xs: list[float], p: float) -> float:
     if not xs:
         return 0.0
@@ -469,6 +707,12 @@ def main() -> None:
     ap.add_argument("--iter", type=int, default=2_000, help="iterations per path")
     ap.add_argument("--json", type=str, default="bench/results/latest.json")
     ap.add_argument(
+        "--pq",
+        action="store_true",
+        help="run the pq1 receipt bench (docs/nfr/pq-bench-v1.md) instead of the hot path; "
+        "skips cleanly when ML-DSA is unavailable",
+    )
+    ap.add_argument(
         "--k1",
         action="store_true",
         help="run the k1 boot-streaming bench (spec boot-streaming-v0.1) instead of the hot path",
@@ -482,6 +726,9 @@ def main() -> None:
     args = ap.parse_args()
     if args.k1:
         k1_main(args)
+        return
+    if args.pq:
+        pq1_main(args)
         return
     n = args.iter
 

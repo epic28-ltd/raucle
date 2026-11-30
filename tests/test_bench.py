@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from raucle.async_receipt_sink import AsyncReceiptSink, ReceiptSinkOverflow
+from raucle.pq import pq_available
 
 _REPO = Path(__file__).resolve().parent.parent
 
@@ -155,3 +156,52 @@ def test_bench_results_recorded_from_this_machine():
     assert set(payload["results"]) == _EXPECTED_PATHS
     for stats in payload["results"].values():
         assert 0 < stats["p50_us"] <= stats["p99_us"]
+
+
+# ---------------------------------------------------------------------------
+# pq1 receipt bench (--pq): hybrid vs classical legs, ML-DSA-gated
+# ---------------------------------------------------------------------------
+
+_PQ_EXPECTED_PATHS = {
+    "pq_sign_classical",
+    "pq_sign_hybrid",
+    "pq_emit_classical",
+    "pq_emit_hybrid",
+    "pq_verify_classical",
+    "pq_verify_hybrid",
+    "pq_store_append_classical",
+    "pq_store_append_hybrid",
+    "pq_receipt_size",
+}
+
+
+@pytest.mark.skipif(not pq_available(), reason="ML-DSA-65 unavailable in this cryptography build")
+def test_bench_pq_harness_smoke(tmp_path: Path) -> None:
+    out = tmp_path / "pq-smoke.json"
+    cmd = [
+        sys.executable,
+        str(_REPO / "bench" / "run_bench.py"),
+        "--pq",
+        "--iter",
+        "20",
+        "--json",
+        str(out),
+    ]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(_REPO)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=env)  # noqa: S603
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    payload = json.loads(out.read_text())
+    assert payload["bench"] == "pq1-receipt-bench"
+    assert set(payload["results"]) == _PQ_EXPECTED_PATHS
+    for path, stats in payload["results"].items():
+        if path == "pq_receipt_size":
+            continue
+        for key in ("p50_us", "p99_us", "mean_us", "ceiling_ops_s"):
+            assert key in stats, (path, key)
+        assert stats["p99_us"] >= stats["p50_us"] >= 0
+    # the measured sizes: the pq1 slot is the 64 + 3309 byte concatenation
+    size = payload["results"]["pq_receipt_size"]
+    assert size["hybrid"]["signature_slot_raw_bytes"] == 3373
+    assert size["classical"]["signature_slot_raw_bytes"] == 64
+    assert size["signature_slot_bytes_ratio"] == 52.7

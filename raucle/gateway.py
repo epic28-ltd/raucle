@@ -4063,10 +4063,13 @@ class RaucleGateway:
             decision = self._check_eqr_narrowed(
                 eqr_narrowed_token, token, tool, actual_agent_id, args
             )
-        # Approval reference presented (PR-E): honour it only if it binds
-        # to this exact tool, agent and arguments. Any failure is deny.
+        # A denied gate decision cannot use an approval. If the gate allows
+        # the call, only a validated and consumed approval can satisfy escalation.
         consumed_approval, approval_error = self._consume_call_approval(
-            approval_id, tool=tool, agent_id=actual_agent_id, args=args
+            approval_id if decision.allowed else "",
+            tool=tool,
+            agent_id=actual_agent_id,
+            args=args,
         )
         if approval_error:
             return self._deny_result(
