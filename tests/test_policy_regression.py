@@ -538,3 +538,34 @@ def test_cli_refuses_unusable_report_destination():
         ]
     )
     assert result == 2
+
+
+def test_missing_package_metadata_is_environment_error(monkeypatch):
+    from importlib import metadata
+
+    version = metadata.version
+
+    def installed_version(name):
+        if name == "cffi":
+            raise metadata.PackageNotFoundError(name)
+        return version(name)
+
+    monkeypatch.setattr(metadata, "version", installed_version)
+    with pytest.raises(RegressionEnvironmentError, match="dependency_unavailable"):
+        run_regression(POLICY_A, SCENARIOS)
+
+
+@pytest.mark.parametrize("directory_destination", [True, False])
+def test_cli_reports_unavailable_output(tmp_path, capsys, directory_destination):
+    output = tmp_path
+    if not directory_destination:
+        blocked_parent = tmp_path / "not-a-directory"
+        blocked_parent.touch()
+        output = blocked_parent / "report.json"
+
+    result = policy_regression.main(
+        ["--policy", "missing.yaml", "--scenarios", "missing.json", "--output", str(output)]
+    )
+    assert result == 2
+    assert "output_unavailable" in capsys.readouterr().err
+    assert list(tmp_path.glob("*.tmp")) == []
