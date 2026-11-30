@@ -440,10 +440,9 @@ def accept_deployment(
     extension = payload["x_policy_deploy"]
 
     # Digest binding: the artefact in THIS request is the artefact signed.
-    expected = str(extension.get("artefact_sha256") or "")
-    if expected and not _sha256_hex(artefact.encode("utf-8")).endswith(
-        expected.removeprefix("sha256:")
-    ):
+    expected = extension["artefact_sha256"]
+    actual = _sha256_hex(artefact.encode("utf-8"))
+    if not isinstance(expected, str) or expected.removeprefix("sha256:") != actual:
         _audit(
             "digest_mismatch",
             {"policy_digest": sha256_text(artefact), "issuer": payload.get("iss")},

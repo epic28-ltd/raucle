@@ -509,3 +509,12 @@ class TestMethodAgnosticGating:
             receipt = hdrs.get("x-raucle-receipt")
             assert receipt is not None
             assert receipt in receipts_file.read_text()
+
+
+def test_urlgate_cli_requires_public_bind_consent():
+    from raucle.urlgate import parse_listen
+
+    assert parse_listen("localhost:8095") == ("127.0.0.1", 8095)
+    with pytest.raises(SystemExit, match="non-loopback listen requires"):
+        parse_listen("0.0.0.0:8095")
+    assert parse_listen("0.0.0.0:8095", allow_public=True) == ("0.0.0.0", 8095)

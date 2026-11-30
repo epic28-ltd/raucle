@@ -1869,7 +1869,7 @@ def test_feed_list_after_merge(tmp_path, capsys):
     store_dir = tmp_path / "store"
     store_dir.mkdir()
     store = FeedStore.open(str(store_dir))
-    store.merge(feed)
+    store.merge(feed, pubkey_pem=signer.public_key_pem)
     code, out, _ = run(capsys, "feed", "list", "--store", str(store_dir))
     assert code == 0
     assert "evil" in out

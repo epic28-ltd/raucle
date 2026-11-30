@@ -248,3 +248,24 @@ class TestRequiredArgumentEnforcement:
     def test_every_advertised_tool_has_required_map_entry(self, server: MCPServer):
         for name in server._tool_dispatch:
             assert name in server._tool_required
+
+
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("detect_injection", {"prompt": "plain text", "mode": "unknown"}),
+        ("scan_mcp_manifest", {"manifest": {"unsupported": []}}),
+    ],
+)
+def test_scanner_tool_rejects_invalid_configuration(name, args):
+    response = MCPServer().handle_message(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            }
+        )
+    )
+    assert response["result"]["isError"] is True

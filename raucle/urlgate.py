@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import http.client
+import ipaddress
 import json
 import logging
 import ssl
@@ -548,13 +549,28 @@ def serve(config: UrlGateConfig) -> int:
     return 0
 
 
+def parse_listen(value: str, *, allow_public: bool = False) -> tuple[str, int]:
+    """Parse the CLI bind address and require consent for a non-loopback bind."""
+    host, port = value.rsplit(":", 1)
+    host = "127.0.0.1" if host.lower() == "localhost" else host
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback and not allow_public:
+        raise SystemExit("urlgate: non-loopback listen requires --i-know-this-is-public")
+    return host, int(port)
+
+
 def run_from_args(args: argparse.Namespace) -> int:
     """CLI entry: build config from argparse and serve."""
-    host, port_s = args.listen.rsplit(":", 1)
+    host, port = parse_listen(
+        args.listen, allow_public=getattr(args, "i_know_this_is_public", False)
+    )
     cfg = UrlGateConfig(
         upstream=args.upstream,
         listen_host=host,
-        listen_port=int(port_s),
+        listen_port=port,
         policy_file=args.policy or "",
         receipt_store=args.receipts or DEFAULT_RECEIPT_STORE,
         receipt_store_dir=args.receipts_dir or "",
@@ -569,6 +585,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="raucle urlgate", description="URL-switch gate proxy for SDK clients"
     )
     p.add_argument("--listen", default="127.0.0.1:8095", help="host:port to bind")
+    p.add_argument("--i-know-this-is-public", action="store_true", help="allow non-loopback bind")
     p.add_argument("--upstream", default=DEFAULT_UPSTREAM, help="upstream base URL")
     p.add_argument("--policy", default="", help="gate policy YAML (default: urlgate-policies.yaml)")
     p.add_argument("--receipts", default=DEFAULT_RECEIPT_STORE, help="receipt JSONL file")

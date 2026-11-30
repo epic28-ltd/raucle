@@ -30,7 +30,7 @@ Usage (consumer)::
     feed = Feed.load("feed.json")
     feed.verify(pubkey_pem=trusted_pem)  # raises if signature/root invalid
     store = FeedStore.open("~/.raucle/feeds")
-    store.merge(feed)
+    store.merge(feed, pubkey_pem=trusted_pem)
     rules = store.as_pattern_rules()  # feed into Scanner(extra_patterns=...)
 
 Design
@@ -186,6 +186,8 @@ class SignedIOC:
             raise ValueError("pattern must not be empty")
         if not self.issuer:
             raise ValueError("issuer must not be empty")
+        if self.expires_at is not None and type(self.expires_at) is not int:
+            raise ValueError("expires_at must be an integer or null")
 
 
 @dataclass
@@ -274,9 +276,18 @@ class Feed:
             )
 
         pub = _load_pubkey(self.public_key_pem)
+        serialization, _ = _require_crypto()
+        canonical_key = pub.public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        if self.key_id != _sha256_hex(canonical_key)[:16]:
+            raise ValueError("feed key_id does not match its signing key")
         _ed25519_verify(pub, _canonical_json(self.manifest_body()), _b64d(self.signature))
 
         for ioc in self.iocs:
+            ioc.validate_shape()
+            if ioc.issuer != self.issuer or ioc.key_id != self.key_id:
+                raise ValueError("IOC issuer and key_id must match the feed")
             expected_h = ioc.compute_content_hash()
             if expected_h != ioc.content_hash:
                 raise ValueError(
@@ -443,7 +454,10 @@ class FeedStore:
         safe = feed_id.replace("/", "__").replace("..", "_")
         return self.root / f"{safe}.json"
 
-    def merge(self, feed: Feed, *, pubkey_pem: str | None = None) -> None:
+    def merge(self, feed: Feed, *, pubkey_pem: str) -> None:
+        """Store a feed authenticated by an independently supplied signing key."""
+        if not pubkey_pem or not pubkey_pem.strip():
+            raise ValueError("a pinned feed public key is required")
         feed.verify(pubkey_pem=pubkey_pem)
         path = self._feed_path(feed.feed_id)
         tmp = path.with_suffix(".json.tmp")
@@ -454,7 +468,9 @@ class FeedStore:
         feeds: list[Feed] = []
         for p in sorted(self.root.glob("*.json")):
             try:
-                feeds.append(Feed.load(p))
+                feed = Feed.load(p)
+                feed.verify()
+                feeds.append(feed)
             except Exception as exc:
                 logger.warning("skipping unreadable feed %s: %s", p, exc)
         return feeds
@@ -462,16 +478,16 @@ class FeedStore:
     def all_iocs(self) -> list[SignedIOC]:
         """Return all non-revoked, non-expired IOCs across all subscribed feeds."""
         now = _now()
-        # Collect revocations per-issuer first; an issuer can only revoke its own IOCs.
-        revocations: dict[str, set[str]] = {}
+        # Revocations apply only to IOCs from the same issuer and signing key.
+        revocations: dict[tuple[str, str], set[str]] = {}
         all_iocs: list[SignedIOC] = []
         for feed in self.list_feeds():
             for ioc in feed.iocs:
-                revocations.setdefault(ioc.issuer, set()).update(ioc.revokes)
+                revocations.setdefault((ioc.issuer, ioc.key_id), set()).update(ioc.revokes)
                 all_iocs.append(ioc)
         result: list[SignedIOC] = []
         for ioc in all_iocs:
-            if ioc.content_hash in revocations.get(ioc.issuer, set()):
+            if ioc.content_hash in revocations.get((ioc.issuer, ioc.key_id), set()):
                 continue
             if ioc.expires_at is not None and now >= ioc.expires_at:
                 continue
