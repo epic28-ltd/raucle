@@ -17,21 +17,41 @@ tests/test_x2_verifier.py drives.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from raucle.audit import Ed25519Signer
 from raucle.cross_org import _parse_receipt_text, verify_receipt_cross_org
-from raucle.provenance import AgentIdentity, ProvenanceLogger, _canonical_json
+from raucle.pq import (
+    HybridSigner,
+    PQUnavailable,
+    pq_available,
+    pq_generate,
+    pq_key_id_from_public_key,
+    pq_public_key_pem,
+)
+from raucle.provenance import (
+    AgentIdentity,
+    ProvenanceLogger,
+    _b64url_encode,
+    _canonical_json,
+)
 from raucle.transparency import (
     LOG_GENESIS_PREV_HASH,
     compute_log_entry_hash,
 )
 from raucle.trust_registry import TrustRegistry
+
+requires_mldsa = pytest.mark.skipif(
+    not pq_available(), reason="ML-DSA-65 unavailable in this cryptography build"
+)
 
 # ---------------------------------------------------------------------------
 # Fixture builders: a real operator-signed registry + a real org-A receipt
@@ -931,3 +951,360 @@ def test_page_scope_leg_unstated_when_registry_publishes_nothing(tmp_path):
         cwd=ROOT,
     )
     assert r.returncode == 0, f"harness failed:\n{r.stdout}\n{r.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# pq1 hybrid receipts in the cross-org receipt leg (additive)
+# ---------------------------------------------------------------------------
+
+
+def _hybrid_registry(
+    identity: AgentIdentity,
+    operator: Ed25519Signer,
+    pq_public_pem: str,
+    *,
+    issuer: str = "org-a",
+    path: Path | None = None,
+) -> TrustRegistry:
+    """The signed registry with org A's DUAL-key publish: the classical Ed25519
+    key (plus statement) AND the issuer's ML-DSA-65 key."""
+    reg = _registry(identity, operator, issuer=issuer, path=path)
+    reg.publish_pq_key(pq_public_pem, issuer=issuer)
+    return reg
+
+
+def _hybrid_receipt_chain(
+    identity: AgentIdentity, pq_private: Any, tmp_path: Path
+) -> tuple[str, Path, str]:
+    """Mint a real two-receipt chain under quantum_mode='strict' with a FIXED
+    ML-DSA key the registry published. Returns (chain_text, chain_path, leaf)."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    writer = ProvenanceLogger(
+        identity,
+        sink_path=tmp_path / "chain.jsonl",
+        quantum_mode="strict",
+        pq_private_key=pq_private,
+    )
+    root = writer.record_user_input("read ACC-1 ledger")
+    leaf = writer.record_tool_call(
+        parents=[root],
+        tool="tool.ledger.get",
+        input_args={"account": "ACC-1"},
+        output={"ok": True},
+    )
+    writer.close()
+    text = (tmp_path / "chain.jsonl").read_text(encoding="utf-8").strip()
+    return text, tmp_path / "chain.jsonl", leaf
+
+
+def _rehash_envelope(jws: str) -> str:
+    """The envelope for a rebuilt JWS (hash recomputed over the exact bytes)."""
+    return json.dumps(
+        {
+            "receipt_hash": "sha256:" + hashlib.sha256(jws.encode("ascii")).hexdigest(),
+            "jws": jws,
+        }
+    )
+
+
+@requires_mldsa
+def test_cross_org_hybrid_happy_path(tmp_path):
+    """A raucle/pq1 chain verifies cross-org when the registry dual-key publish
+    carries the ML-DSA-65 key; require_pq strict mode stays green too."""
+    operator = _operator_signer()
+    identity = _org_a_identity()
+    pq_private, pq_public, _pq_kid = pq_generate()
+    _hybrid_registry(
+        identity,
+        operator,
+        pq_public_key_pem(pq_public),
+        path=tmp_path / "registry.jsonl",
+    )
+    text, _chain, leaf = _hybrid_receipt_chain(identity, pq_private, tmp_path / "sub")
+    anchor = operator.public_key_pem()
+
+    v = verify_receipt_cross_org(
+        text,
+        registry_path=tmp_path / "registry.jsonl",
+        operator_public_pem=anchor,
+    )
+    assert v.valid, v.reasons
+    assert v.registry_verified
+    assert v.receipt_verified
+    assert v.scope_verified is True
+    assert v.issuer == "org-a"
+    assert leaf.startswith("sha256:")
+    v2 = verify_receipt_cross_org(
+        text,
+        registry_path=tmp_path / "registry.jsonl",
+        operator_public_pem=anchor,
+        require_pq=True,
+    )
+    assert v2.valid, v2.reasons
+
+
+@requires_mldsa
+def test_cross_org_hybrid_explicit_pq_keys_path(tmp_path):
+    """The audit-pack style alternative: with the registry publishing only the
+    classical key, an explicit pq_public_keys mapping supplies the ML-DSA-65
+    leg (keyed by the receipts' pqk)."""
+    operator = _operator_signer()
+    identity = _org_a_identity()
+    pq_private, pq_public, pq_kid = pq_generate()
+    _registry(identity, operator, path=tmp_path / "registry.jsonl")
+    text, _chain, _leaf = _hybrid_receipt_chain(identity, pq_private, tmp_path / "sub")
+
+    v = verify_receipt_cross_org(
+        text,
+        registry_path=tmp_path / "registry.jsonl",
+        operator_public_pem=operator.public_key_pem(),
+        pq_public_keys={pq_kid: pq_public_key_pem(pq_public)},
+    )
+    assert v.valid, v.reasons
+    # Without the mapping the same chain refuses: unknown PQ issuer.
+    v2 = verify_receipt_cross_org(
+        text,
+        registry_path=tmp_path / "registry.jsonl",
+        operator_public_pem=operator.public_key_pem(),
+    )
+    assert not v2.valid
+    assert "agent ML-DSA key" in " ".join(v2.reasons)
+
+
+@requires_mldsa
+def test_cross_org_classical_chain_refused_under_require_pq(tmp_path):
+    """No-downgrade regression 1: under require_pq, a classical-only chain is
+    refused by name; without the flag it still verifies."""
+    operator = _operator_signer()
+    identity = _org_a_identity()
+    _registry(identity, operator, path=tmp_path / "registry.jsonl")
+    line, _chain, _leaf = _receipt_chain(identity, tmp_path)
+    anchor = operator.public_key_pem()
+
+    v = verify_receipt_cross_org(
+        line,
+        registry_path=tmp_path / "registry.jsonl",
+        operator_public_pem=anchor,
+        require_pq=True,
+    )
+    assert not v.valid
+    joined = " ".join(v.reasons)
+    assert "require_pq" in joined and "raucle/pq1" in joined
+    v_ok = verify_receipt_cross_org(
+        line,
+        registry_path=tmp_path / "registry.jsonl",
+        operator_public_pem=anchor,
+    )
+    assert v_ok.valid, v_ok.reasons
+
+
+@requires_mldsa
+def test_cross_org_hybrid_with_stripped_or_invalid_mldsa_refused(tmp_path):
+    """No-downgrade regression 2: a hybrid receipt whose ML-DSA component is
+    stripped (an Ed25519-only slot re-signed under the pq1 header) or corrupted
+    (ED intact, PQ tampered) fails the receipt leg, named."""
+    operator = _operator_signer()
+    identity = _org_a_identity()
+    pq_private, pq_public, _pq_kid = pq_generate()
+    _hybrid_registry(
+        identity,
+        operator,
+        pq_public_key_pem(pq_public),
+        path=tmp_path / "registry.jsonl",
+    )
+    text, _chain, _leaf = _hybrid_receipt_chain(identity, pq_private, tmp_path / "sub")
+    anchor = operator.public_key_pem()
+    lines = text.splitlines()
+    leaf_env = json.loads(lines[-1])
+    parts = leaf_env["jws"].split(".")
+
+    # (a) stripped: the slot rebuilt as an Ed25519-only signature over the same
+    #     bytes, under the SAME pq1 header - framing refuses before any crypto.
+    signing_input = (parts[0] + "." + parts[1]).encode("ascii")
+    stripped_jws = parts[0] + "." + parts[1] + "." + _b64url_encode(identity.sign(signing_input))
+    stripped_text = "\n".join(lines[:-1] + [_rehash_envelope(stripped_jws)])
+    v = verify_receipt_cross_org(
+        stripped_text,
+        registry_path=tmp_path / "registry.jsonl",
+        operator_public_pem=anchor,
+    )
+    assert not v.valid
+    assert v.registry_verified
+    assert any("signature verification failed" in r for r in v.reasons)
+
+    # (b) corrupted ML-DSA-65 component: the Ed25519 half is untouched, the PQ
+    #     half must fail the hybrid verification on its own.
+    raw = bytearray(base64.urlsafe_b64decode(parts[2] + "=" * (-len(parts[2]) % 4)))
+    raw[-1] ^= 0xFF
+    corrupted_jws = ".".join(parts[:2]) + "." + _b64url_encode(bytes(raw))
+    corrupted_text = "\n".join(lines[:-1] + [_rehash_envelope(corrupted_jws)])
+    v2 = verify_receipt_cross_org(
+        corrupted_text,
+        registry_path=tmp_path / "registry.jsonl",
+        operator_public_pem=anchor,
+    )
+    assert not v2.valid
+    assert any("signature verification failed" in r for r in v2.reasons)
+
+
+@requires_mldsa
+def test_cross_org_hybrid_chain_without_pq_publication_refused(tmp_path):
+    """No-downgrade regression 3: a hybrid chain that would verify locally is
+    still refused when the registry never published the ML-DSA-65 key and no
+    explicit keys are supplied: unknown PQ issuer, fail-closed, before any
+    signature runs."""
+    operator = _operator_signer()
+    identity = _org_a_identity()
+    pq_private, _pq_public, _pq_kid = pq_generate()
+    _registry(identity, operator, path=tmp_path / "registry.jsonl")
+    text, _chain, _leaf = _hybrid_receipt_chain(identity, pq_private, tmp_path / "sub")
+
+    v = verify_receipt_cross_org(
+        text,
+        registry_path=tmp_path / "registry.jsonl",
+        operator_public_pem=operator.public_key_pem(),
+    )
+    assert not v.valid
+    assert v.registry_verified
+    joined = " ".join(v.reasons)
+    assert "agent ML-DSA key" in joined
+    assert "not in the registry (unknown PQ issuer)" in joined
+
+
+@requires_mldsa
+def test_cross_org_revoked_pq_key_refused_named(tmp_path):
+    """A revoked ML-DSA-65 key is its own named refusal (the mirror of the
+    classical revocation path), never the generic unknown-issuer wording."""
+    operator = _operator_signer()
+    identity = _org_a_identity()
+    pq_private, pq_public, pq_kid = pq_generate()
+    _hybrid_registry(
+        identity,
+        operator,
+        pq_public_key_pem(pq_public),
+        path=tmp_path / "registry.jsonl",
+    )
+    text, _chain, _leaf = _hybrid_receipt_chain(identity, pq_private, tmp_path / "sub")
+    reg = TrustRegistry(path=tmp_path / "registry.jsonl", operator_signer=operator)
+    reg.revoke(pq_kid, reason="pq compromise")
+
+    v = verify_receipt_cross_org(
+        text,
+        registry_path=tmp_path / "registry.jsonl",
+        operator_public_pem=operator.public_key_pem(),
+    )
+    assert not v.valid
+    assert v.revoked
+    joined = " ".join(v.reasons)
+    assert "agent ML-DSA key" in joined and "revoked" in joined
+    assert "pq compromise" in joined
+
+
+@requires_mldsa
+def test_cross_org_mixed_classical_and_hybrid_chain(tmp_path):
+    """Migration window semantics: a classical root plus a hybrid child
+    verifies WITHOUT require_pq; the same chain is refused WITH require_pq,
+    named against the classical line."""
+    operator = _operator_signer()
+    identity = _org_a_identity()
+    pq_private, pq_public, pq_kid = pq_generate()
+    _hybrid_registry(
+        identity,
+        operator,
+        pq_public_key_pem(pq_public),
+        path=tmp_path / "registry.jsonl",
+    )
+    line, _chain, leaf = _receipt_chain(identity, tmp_path)
+    from raucle.provenance import Operation, ProvenanceReceipt, hash_obj
+
+    receipt = ProvenanceReceipt(
+        agent_id=identity.statement.agent_id,
+        agent_key_id=identity.key_id,
+        operation=Operation.TOOL_CALL,
+        parents=[leaf],
+        input_hash=hash_obj({"account": "ACC-1"}),
+        output_hash=hash_obj({"ok": True}),
+        tool="tool.ledger.get",
+        taint=["external_user"],
+        issued_at=1_700_000_000,
+    )
+    hybrid = HybridSigner(
+        ed25519_private=identity._private_key,
+        pq_private=pq_private,
+        pq_key_id=pq_key_id_from_public_key(pq_private.public_key()),
+    )
+    assert hybrid.pq_key_id == pq_kid
+    receipt.sign(identity, hybrid=hybrid)
+    chain_text = (
+        line + "\n" + json.dumps({"receipt_hash": receipt.receipt_hash, "jws": receipt.jws})
+    )
+    assert len(chain_text.splitlines()) == 3  # classical root + leaf, then the hybrid child
+
+    v = verify_receipt_cross_org(
+        chain_text,
+        registry_path=tmp_path / "registry.jsonl",
+        operator_public_pem=operator.public_key_pem(),
+    )
+    assert v.valid, v.reasons
+    v2 = verify_receipt_cross_org(
+        chain_text,
+        registry_path=tmp_path / "registry.jsonl",
+        operator_public_pem=operator.public_key_pem(),
+        require_pq=True,
+    )
+    assert not v2.valid
+    assert "require_pq" in " ".join(v2.reasons)
+
+
+@requires_mldsa
+def test_cross_org_hybrid_round_trip_serialisation(tmp_path):
+    """Round-trip serialisation: chain text re-encoded per line (json load +
+    dump) still verifies, including under require_pq."""
+    operator = _operator_signer()
+    identity = _org_a_identity()
+    pq_private, pq_public, _pq_kid = pq_generate()
+    _hybrid_registry(
+        identity,
+        operator,
+        pq_public_key_pem(pq_public),
+        path=tmp_path / "registry.jsonl",
+    )
+    text, _chain, _leaf = _hybrid_receipt_chain(identity, pq_private, tmp_path / "sub")
+    round_tripped = "\n".join(
+        json.dumps(json.loads(line)) for line in text.splitlines() if line.strip()
+    )
+    assert round_tripped
+
+    v = verify_receipt_cross_org(
+        round_tripped,
+        registry_path=tmp_path / "registry.jsonl",
+        operator_public_pem=operator.public_key_pem(),
+        require_pq=True,
+    )
+    assert v.valid, v.reasons
+
+
+@requires_mldsa
+def test_cross_org_pq_unavailable_raises_distinct(tmp_path, monkeypatch):
+    """A runtime without ML-DSA support surfaces PQUnavailable from the receipt
+    leg: never a silent classical pass and never a plain verdict refusal."""
+    import raucle.pq as pq
+
+    operator = _operator_signer()
+    identity = _org_a_identity()
+    pq_private, pq_public, _pq_kid = pq_generate()
+    _hybrid_registry(
+        identity,
+        operator,
+        pq_public_key_pem(pq_public),
+        path=tmp_path / "registry.jsonl",
+    )
+    text, _chain, _leaf = _hybrid_receipt_chain(identity, pq_private, tmp_path / "sub")
+    monkeypatch.setattr(pq, "_HAS_MLDSA", False)
+    monkeypatch.setattr(pq, "mldsa", None)
+    with pytest.raises(PQUnavailable):
+        verify_receipt_cross_org(
+            text,
+            registry_path=tmp_path / "registry.jsonl",
+            operator_public_pem=operator.public_key_pem(),
+        )

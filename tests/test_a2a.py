@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -12,7 +13,17 @@ import pytest
 pytest.importorskip("cryptography")
 
 from raucle import a2a
+from raucle.pq import (
+    HybridSigner,
+    PQUnavailable,
+    pq_available,
+    pq_generate,
+)
 from raucle.provenance import AgentIdentity
+
+requires_mldsa = pytest.mark.skipif(
+    not pq_available(), reason="ML-DSA-65 unavailable in this cryptography build"
+)
 
 ISS = "https://acme.example/raucle"
 CAP = "sha256:" + "ab" * 32
@@ -272,3 +283,262 @@ def test_demo_runs_and_exits_zero(tmp_path):
     assert "RESULT: AUTHORISED" in proc.stdout
     assert proc.stdout.count("✗ REJECTED") == 5
     assert "AUTHZ BROKEN" not in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# pq1 hybrid hand-offs (additive; opt-in hybrid emission, fail-closed verify)
+# ---------------------------------------------------------------------------
+
+
+def _hybrid_cards(skill_caps=None):
+    """A dual-key caller card (Ed25519 + ML-DSA-65 published) plus the hybrid
+    signer wrapping the orchestrator's own Ed25519 key."""
+    payments = AgentIdentity.generate(agent_id="agent:acme-payments")
+    orch = AgentIdentity.generate(agent_id="agent:acme-orchestrator")
+    hybrid = HybridSigner.from_ed25519(orch._private_key)
+    callee = {
+        "url": "https://agents.acme.example/pay",
+        "skills": [{"id": "transfer"}],
+        "metadata": a2a.card_metadata(
+            iss=ISS,
+            key_id=payments.key_id,
+            public_key_b64=a2a.issuer_public_b64(payments.public_key_pem()),
+            skill_capabilities=skill_caps,
+        ),
+    }
+    caller = {
+        "url": "https://agents.acme.example/orchestrator",
+        "metadata": a2a.card_metadata(
+            iss=ISS,
+            key_id=orch.key_id,
+            public_key_b64=a2a.issuer_public_b64(orch.public_key_pem()),
+            pq_public_key_b64=a2a.issuer_pq_public_b64(hybrid.pq_private.public_key()),
+        ),
+    }
+    return orch, hybrid, caller, callee
+
+
+def _hybrid_handoff(orch, hybrid, callee, *, skill="transfer", cap=CAP):
+    jws, _rid = a2a.emit_handoff(
+        orch,
+        iss=ISS,
+        skill=skill,
+        target_url=callee["url"],
+        skill_input=INPUT,
+        parents=[ROOT],
+        issued_at=1_700_000_000,
+        capability_proof_hash=cap,
+        hybrid=hybrid,
+    )
+    return jws
+
+
+def _classical_card_from(orch):
+    """The caller card with the Ed25519 issuer key only (no PQ publication)."""
+    return {
+        "url": "https://agents.acme.example/orchestrator",
+        "metadata": a2a.card_metadata(
+            iss=ISS,
+            key_id=orch.key_id,
+            public_key_b64=a2a.issuer_public_b64(orch.public_key_pem()),
+        ),
+    }
+
+
+def _slot_raw_bytes(jws: str) -> bytes:
+    seg = jws.split(".")[2]
+    return base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4))
+
+
+@requires_mldsa
+def test_hybrid_handoff_verifies_offline():
+    """Happy path: a dual-key card plus a pq1 hand-off verifying both components."""
+    orch, hybrid, caller, callee = _hybrid_cards(skill_caps={"transfer": CAP})
+    jws = _hybrid_handoff(orch, hybrid, callee)
+    # Wire shape unchanged for JOSE: still a three-segment Compact JWS whose
+    # slot carries BOTH signatures at the constant framing (64 + 3309 bytes).
+    assert len(jws.split(".")) == 3
+    assert len(_slot_raw_bytes(jws)) == 64 + 3309
+    v = a2a.verify_handoff(jws, caller, callee)
+    assert v.ok, v.reason
+    assert v.skill == "transfer"
+
+
+@requires_mldsa
+def test_hybrid_handoff_verifies_with_explicit_pq_key():
+    """The explicit pq_public_key argument supplies the PQ leg when the card
+    publishes only the classical key; raw bytes and key objects both resolve."""
+    orch, hybrid, _caller, callee = _hybrid_cards(skill_caps={"transfer": CAP})
+    jws = _hybrid_handoff(orch, hybrid, callee)
+    card = _classical_card_from(orch)
+    v = a2a.verify_handoff(jws, card, callee, pq_public_key=hybrid.pq_private.public_key())
+    assert v.ok, v.reason
+    v2 = a2a.verify_handoff(
+        jws, card, callee, pq_public_key=hybrid.pq_private.public_key().public_bytes_raw()
+    )
+    assert v2.ok, v2.reason
+
+
+@requires_mldsa
+def test_hybrid_handoff_under_require_pq_stays_green():
+    orch, hybrid, caller, callee = _hybrid_cards(skill_caps={"transfer": CAP})
+    jws = _hybrid_handoff(orch, hybrid, callee)
+    v = a2a.verify_handoff(jws, caller, callee, require_pq=True)
+    assert v.ok, v.reason
+
+
+@requires_mldsa
+def test_classical_handoff_refused_under_require_pq():
+    """No-downgrade regression 1: a classical-only hand-off is refused by name
+    under require_pq, and still verifies without the flag (backward compat)."""
+    orch, caller, callee = _cards(skill_caps={"transfer": CAP})
+    jws = _handoff(orch, callee)
+    v = a2a.verify_handoff(jws, caller, callee, require_pq=True)
+    assert not v.ok
+    assert "require_pq" in v.reason
+    assert "raucle/pq1" in v.reason
+    assert a2a.verify_handoff(jws, caller, callee).ok
+
+
+@requires_mldsa
+def test_hybrid_handoff_with_stripped_mldsa_refused():
+    """No-downgrade regression 2a: the ML-DSA-65 component stripped, leaving an
+    Ed25519-only slot under a pq1 header, is refused on the fixed 3373-byte
+    framing BEFORE any crypto runs."""
+    orch, hybrid, caller, callee = _hybrid_cards(skill_caps={"transfer": CAP})
+    jws = _hybrid_handoff(orch, hybrid, callee)
+    header_b64, payload_b64, _sig_b64 = jws.split(".")
+    signing_input = (header_b64 + "." + payload_b64).encode("ascii")
+    stripped = header_b64 + "." + payload_b64 + "." + a2a._b64url_encode(orch.sign(signing_input))
+    v = a2a.verify_handoff(stripped, caller, callee)
+    assert not v.ok
+    assert "3373" in v.reason
+    assert a2a.verify_handoff(stripped, caller, callee, require_pq=True).ok is False
+
+
+@requires_mldsa
+def test_hybrid_handoff_with_invalid_mldsa_component_refused():
+    """No-downgrade regression 2b: a corrupt ML-DSA-65 component (the Ed25519
+    half still valid) fails the receipt, and the reason names the component."""
+    orch, hybrid, caller, callee = _hybrid_cards(skill_caps={"transfer": CAP})
+    jws = _hybrid_handoff(orch, hybrid, callee)
+    header_b64, payload_b64, sig_b64 = jws.split(".")
+    raw = bytearray(_slot_raw_bytes(jws))
+    raw[-1] ^= 0xFF  # the tamper lands inside the ML-DSA-65 (trailing) component
+    tampered = header_b64 + "." + payload_b64 + "." + a2a._b64url_encode(bytes(raw))
+    v = a2a.verify_handoff(tampered, caller, callee)
+    assert not v.ok
+    assert "ML-DSA-65" in v.reason
+
+
+@requires_mldsa
+def test_hybrid_handoff_refused_when_pq_key_not_supplied():
+    """No-downgrade regression 3: a hybrid hand-off whose classical leg would
+    verify is refused when no ML-DSA-65 key is resolvable - neither supplied
+    nor published on the pinned card."""
+    orch, hybrid, caller, callee = _hybrid_cards(skill_caps={"transfer": CAP})
+    jws = _hybrid_handoff(orch, hybrid, callee)
+    v = a2a.verify_handoff(jws, _classical_card_from(orch), callee)
+    assert not v.ok
+    assert "ML-DSA-65" in v.reason
+    # And a card publishing a DIFFERENT PQ key is an unknown pqk: refused.
+    other_hybrid = HybridSigner.from_ed25519(orch._private_key)
+    decoy_card = _classical_card_from(orch)
+    decoy_card["metadata"] = a2a.card_metadata(
+        iss=ISS,
+        key_id=orch.key_id,
+        public_key_b64=a2a.issuer_public_b64(orch.public_key_pem()),
+        pq_public_key_b64=a2a.issuer_pq_public_b64(other_hybrid.pq_private.public_key()),
+    )
+    v2 = a2a.verify_handoff(jws, decoy_card, callee)
+    assert not v2.ok
+    assert "does not name" in v2.reason
+
+
+@requires_mldsa
+def test_hybrid_slot_oversized_fails_closed():
+    """Fail closed oversized: a slot one byte over the exact framing is refused
+    on its length, before any signature is checked."""
+    orch, hybrid, caller, callee = _hybrid_cards(skill_caps={"transfer": CAP})
+    jws = _hybrid_handoff(orch, hybrid, callee)
+    header_b64, payload_b64, _sig_b64 = jws.split(".")
+    oversized = (
+        header_b64 + "." + payload_b64 + "." + a2a._b64url_encode(_slot_raw_bytes(jws) + b"\x00")
+    )
+    v = a2a.verify_handoff(oversized, caller, callee)
+    assert not v.ok
+    assert "3374" in v.reason
+
+
+@requires_mldsa
+def test_hybrid_handoff_round_trips_serialisation():
+    """The hybrid receipt survives a JSON round-trip of the message it is
+    attached to, and still verifies from the carried bytes."""
+    orch, hybrid, caller, callee = _hybrid_cards(skill_caps={"transfer": CAP})
+    jws = _hybrid_handoff(orch, hybrid, callee)
+    msg = a2a.attach_to_message({"messageId": "m", "parts": []}, jws)
+    msg2 = json.loads(json.dumps(msg))
+    carried = msg2["metadata"][a2a.RAUCLE_A2A_EXTENSION_URI]["receipt"]
+    assert carried == jws
+    v = a2a.verify_handoff(carried, caller, callee)
+    assert v.ok, v.reason
+
+
+@requires_mldsa
+def test_pq1_header_with_bad_pqk_refused():
+    """A pq1 hand-off whose header does not pin a proper 16-char ML-DSA key id
+    is refused by name."""
+    orch, hybrid, caller, callee = _hybrid_cards(skill_caps={"transfer": CAP})
+    jws = _hybrid_handoff(orch, hybrid, callee)
+    header_b64, payload_b64, sig_b64 = jws.split(".")
+    header = json.loads(a2a._b64url_decode(header_b64))
+    header["pqk"] = "zz"
+    tampered = a2a._b64url_encode(a2a._canonical_json(header)) + "." + payload_b64 + "." + sig_b64
+    v = a2a.verify_handoff(tampered, caller, callee)
+    assert not v.ok
+    assert "pqk" in v.reason
+
+
+@requires_mldsa
+def test_emit_handoff_rejects_non_hybrid_signer():
+    """A hybrid argument that is not the wrapped-identity signer is a hard
+    type error at emit: the classical component must stay bound to the
+    identity key the header names."""
+    orch, _hybrid, _caller, callee = _hybrid_cards()
+    with pytest.raises(TypeError, match="HybridSigner"):
+        a2a.emit_handoff(
+            orch,
+            iss=ISS,
+            skill="transfer",
+            target_url=callee["url"],
+            skill_input=INPUT,
+            parents=[ROOT],
+            issued_at=1_700_000_000,
+            hybrid="not-a-signer",
+        )
+
+
+@requires_mldsa
+def test_hybrid_handoff_runtime_without_mldsa_raises_pq_unavailable(monkeypatch):
+    """PQUnavailable stays distinct from a bad receipt: a runtime without
+    ML-DSA support must surface the capability error, never a classical pass."""
+    import raucle.pq as pq
+
+    orch, hybrid, caller, callee = _hybrid_cards(skill_caps={"transfer": CAP})
+    jws = _hybrid_handoff(orch, hybrid, callee)
+    monkeypatch.setattr(pq, "_HAS_MLDSA", False)
+    monkeypatch.setattr(pq, "mldsa", None)
+    with pytest.raises(PQUnavailable):
+        a2a.verify_handoff(jws, caller, callee)
+
+
+@requires_mldsa
+def test_pq_generate_keypair_wiring_unchanged():
+    """The pq utility layer a2a relies on: key ids are the sha256-derived id and
+    generation keeps returning the (private, public, id) triple."""
+    pq_private, pq_public, pq_key_id = pq_generate()
+    import hashlib
+
+    raw = pq_public.public_bytes_raw()
+    assert pq_key_id == hashlib.sha256(raw).hexdigest()[:16]
+    assert len(raw) == 1952
