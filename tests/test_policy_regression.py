@@ -568,4 +568,28 @@ def test_cli_reports_unavailable_output(tmp_path, capsys, directory_destination)
     )
     assert result == 2
     assert "output_unavailable" in capsys.readouterr().err
-    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_cli_removes_temporary_report_when_replace_fails(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    output = tmp_path / "report.json"
+    output.write_text("previous report", encoding="utf-8")
+    temporary_paths = []
+
+    def reject_replace(source, destination):
+        assert destination == output
+        assert source.is_file()
+        assert json.loads(source.read_text(encoding="utf-8"))["status"] == "error"
+        temporary_paths.append(source)
+        raise OSError("simulated publishing failure")
+
+    monkeypatch.setattr(Path, "replace", reject_replace)
+    result = policy_regression.main(
+        ["--policy", "missing.yaml", "--scenarios", "missing.json", "--output", str(output)]
+    )
+    assert result == 2
+    assert "output_unavailable" in capsys.readouterr().err
+    assert len(temporary_paths) == 1
+    assert not temporary_paths[0].exists()
+    assert output.read_text(encoding="utf-8") == "previous report"
