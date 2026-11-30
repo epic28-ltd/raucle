@@ -547,9 +547,7 @@ def test_hybrid_checkpoint_fail_closed_regressions(mutate):
         # The right kid label holding a DIFFERENT ML-DSA key: the derived
         # id refuses to match the header's pqk.
         other = pq_generate()
-        keys: dict[str, bytes | str] | None = {
-            operator.pq_kid: pq_public_key_pem(other[1])
-        }
+        keys: dict[str, bytes | str] | None = {operator.pq_kid: pq_public_key_pem(other[1])}
     else:
         keys = None if mutate == "no_keys" else operator.pq_public_keys
     if mutate == "wrong_operators_key":
