@@ -24,7 +24,7 @@ post-quantum position to the standard migration frameworks.
 |---|---|
 | FIPS 204 (final, Aug 2024) | ML-DSA-65 implemented via the audited `cryptography` library (AWS-LC backend); exact FIPS parameter sizes enforced at parse (3309-byte signatures, 1952-byte keys) |
 | RFC 9964 (JOSE/COSE ML-DSA) | Algorithm naming and JWS integration follow the RFC; the hybrid envelope is specified precisely because no final JOSE composite standard exists yet |
-| NIST SP 1800-38 migration phases | Inventory: complete (every signature surface identified: receipts, chain checkpoints, registry checkpoints, capability tokens, A2A handoffs). Protect: hybrid emission and verification shipped across receipts, audit chains, trust registries, capability tokens, audit packs and transparency verification (details below). Migrate: the remaining roadmap items; operator-side statement emission, KMS/HSM signers and cross-language port completion |
+| NIST SP 1800-38 migration phases | Inventory: complete (every signature surface identified: receipts, chain checkpoints, registry checkpoints, capability tokens, A2A handoffs). Protect: hybrid emission and verification shipped across receipts, audit chains, trust registries, capability tokens, audit packs and transparency verification (details below), A2A handoffs (opt-in `hybrid=` emission; `verify_handoff(require_pq=True, ...)` refuses classical-only handoffs); cross-org verification resolves the hybrid key set through the registry. Migrate: default-on emission once backend saturation is proven, plus the remaining roadmap items (operator-side statement emission, KMS/HSM signers and cross-language port completion) |
 | NCSC PQC migration guidance | The hybrid-then-transition pattern matches NCSC's recommendation to adopt PQC alongside classical rather than waiting for a hard cutover |
 | CNSA 2.0 (NSA NSS transition) | Dated milestones for US national security systems: new NSS acquisitions CNSA 2.0-compliant from January 2027, exclusive use of the suite by 2031 and full NSS migration by 2035 (NSM-10), with ML-DSA-87 and stateful hash-based signatures (LMS/XMSS) as the signature suites. The staged hybrid-then-transition adoption raucle follows is the same protect-through-migration pattern those dates demand; the pq1 profile pins the commercial category 3 tier (ML-DSA-65), not the NSS compliance tier, and raising the tier would be a separately pinned profile revision, not a wire redesign |
 | ANSSI PQC transition views (France) | ANSSI's position paper on the post-quantum cryptography transition and its current post-quantum guidance set a phased agenda: hybridised mechanisms first, with a later move to purely post-quantum algorithms. Hybrid adoption alongside classical Ed25519 is aligned with that recommended hybrid-then-transition migration for an evidence archive that must outlive the transition window |
@@ -61,6 +61,19 @@ post-quantum position to the standard migration frameworks.
   bundles the ML-DSA keys into the self-contained evidence pack;
   `audit-pack verify` re-verifies the hybrid chain fully offline and
   enforces the pack's own `require_pq` declaration.
+- **A2A handoffs**: `emit_handoff(..., hybrid=HybridSigner.from_ed25519(...))`
+  emits the `agent_handoff` receipt under `raucle/pq1` (both signature
+  components in the single-segment Compact slot, `pqk` pinned in the
+  header); a hybrid-capable issuer publishes `pq_public_key` on the
+  caller card; `verify_handoff(require_pq=True, pq_public_key=...)`
+  verifies both components fail-closed and refuses a classical-only
+  handoff under require-pq.
+- **Cross-org verification**:
+  `verify_receipt_cross_org(pq_public_keys=..., require_pq=...)` resolves
+  every ML-DSA-65 key id a receipt declares through the registry's
+  dual-key publish (or explicit keys) before signatures run; hybrid
+  receipts verify under both components, and an unknown or revoked PQ key
+  is a named fail-closed refusal.
 - **Hashes**: SHA-256 throughout. Quantum collision/preimage bounds
   (2^128) remain infeasible; no hash migration needed.
 - **Downgrade resistance**: a hybrid receipt stripped of its ML-DSA
@@ -78,6 +91,8 @@ post-quantum position to the standard migration frameworks.
 | Trust registry | **Hybrid shipped** (dual-key publish/resolve; hybrid operator signatures; issuer PQ keys coexist with classical by design) | Registry sync protocols |
 | Capability tokens | **Hybrid shipped** (issuer pq_private; mint(quantum=True); gate verifies both, fail-closed) | Policy DSL emission |
 | Audit packs | **Hybrid shipped** (`audit-pack build --pq-pubkeys ... --require-pq`; offline verify enforces what the pack declares) | Regulator bundle tooling |
+| A2A handoffs | **Hybrid shipped** (opt-in `hybrid=` emission; dual-key issuer card; `verify_handoff(require_pq=True, ...)` refuses classical-only handoffs) | Gateway-attached verification paths |
+| Cross-org verification | **Hybrid shipped** (registry dual-key resolve or explicit `pq_public_keys`; `require_pq` strict mode; the browser X2 page still denies pq1 receipts, no in-browser ML-DSA) | ML-DSA support in the browser verifier |
 | KMS/HSM signers | Local ML-DSA keys | AWS KMS/Azure Key Vault as providers ship ML-DSA |
 | Cross-language ports | Python authoritative | TS/Go/Rust/C# via their PQ libraries against the published reference vectors |
 
@@ -92,6 +107,10 @@ post-quantum position to the standard migration frameworks.
   surface area.
 - A runtime without ML-DSA support cannot verify pq1 receipts; the
   verifier raises `PQUnavailable` rather than silently downgrading.
+  The same holds on the A2A and cross-org verify paths added here.
+- The browser X2 verifier page still refuses pq1 receipts fail-closed
+  (WebCrypto offers no ML-DSA); the Python library verifies them and the
+  page's refusal is a named runtime limit, never a partial pass.
 - FIPS 204 ML-DSA signing is randomised (hedged), so hybrid receipts
   are not byte-reproducible the way v1 receipts are; the vector
   contract for cross-language ports is verification of the reference

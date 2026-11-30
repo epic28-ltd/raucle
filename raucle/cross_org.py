@@ -35,6 +35,14 @@ never verification input.
 
 Fail-closed throughout: every refusal is named, and nothing partially
 verified is ever reported as verified.
+
+The receipt leg is hybrid-aware (``raucle/pq1``, additive): the ML-DSA-65
+key id a hybrid receipt declares (``pqk``) resolves through the registry's
+dual-key publish (or explicit ``pq_public_keys``) exactly like the Ed25519
+key, the receipt then verifies under BOTH components, and ``require_pq``
+refuses a classical-only chain. An unknown or revoked PQ key is a named
+fail-closed refusal; a runtime without ML-DSA raises ``PQUnavailable``
+from the receipt leg, never a classical pass.
 """
 
 from __future__ import annotations
@@ -45,6 +53,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from raucle.pq import PQ1_ALG, PQ1_PROFILE
 from raucle.provenance import CapabilityStatement, ProvenanceVerifier, VerificationReport
 from raucle.transparency import STATUS_LOG_INCLUDED
 from raucle.trust_registry import RegistryIntegrityError, TrustRegistry
@@ -288,12 +297,41 @@ def _envelope_kids(envelopes: list[dict[str, Any]]) -> tuple[list[str] | None, s
     for env in envelopes:
         payload = _payload_of(env["jws"])
         if payload is None:
-            return None, ("a receipt is not a 3-segment compact JWS (PQ hybrids unsupported here)")
+            return None, (
+                "a receipt is not a 3-segment compact JWS (legacy four-segment "
+                "dot-form hybrids unsupported here)"
+            )
         kid = str(payload.get("agent_key_id", ""))
         if not kid:
             return None, "a receipt payload carries no agent_key_id"
         kids.add(kid)
     return sorted(kids), ""
+
+
+def _envelope_pqks(envelopes: list[dict[str, Any]]) -> set[str]:
+    """The ML-DSA-65 key ids the envelopes declare: the ``pqk`` of every
+    receipt whose header carries the ``raucle/pq1`` profile. These ids must
+    resolve (registry dual-key publish or explicit ``pq_public_keys``)
+    BEFORE any signature runs, or the verdict refuses: a pq1 key that is
+    not published is an unknown PQ key and fails closed. A malformed
+    envelope is deliberately skipped here: the receipt leg names it."""
+    import base64
+
+    pqks: set[str] = set()
+    for env in envelopes:
+        parts = str(env["jws"]).split(".")
+        if len(parts) != 3:
+            continue
+        try:
+            padded = parts[0] + "=" * ((4 - len(parts[0]) % 4) % 4)
+            header = json.loads(base64.urlsafe_b64decode(padded))
+        except (ValueError, IndexError, TypeError):
+            continue
+        if isinstance(header, dict) and header.get(PQ1_PROFILE) == PQ1_ALG:
+            pqk = header.get("pqk")
+            if isinstance(pqk, str) and pqk:
+                pqks.add(pqk)
+    return pqks
 
 
 def _resolve_registry_keys(
@@ -402,6 +440,8 @@ def verify_receipt_cross_org(
     now: int | None = None,
     log_proof: dict[str, Any] | None = None,
     log_operator_public_key_pem: str | None = None,
+    pq_public_keys: dict[str, bytes | str] | None = None,
+    require_pq: bool = False,
 ) -> CrossOrgVerdict:
     """Verify another organisation's receipt offline through the Trust
     Registry: signature (who signed), scope (what was allowed), and,
@@ -428,6 +468,18 @@ def verify_receipt_cross_org(
         The transparency log's inclusion proof for this receipt's digest
         and the pinned log operator key (a separate anchor: the log is a
         separate operator from the registry).
+    pq_public_keys:
+        Explicit ML-DSA-65 public keys (``pq_key_id`` -> PEM) for the
+        ``raucle/pq1`` hybrid receipts, as the audit-pack style alternative
+        to registry publication. Every ``pqk`` a receipt declares is
+        resolved through the registry's dual-key publish first, then from
+        this mapping; an unknown PQ key is a named, fail-closed refusal -
+        the PQ half of a hybrid receipt is never skipped.
+    require_pq:
+        Strict mode: every receipt in the chain must be a ``raucle/pq1``
+        hybrid (a classical-only chain is refused by name). Without it,
+        classical and hybrid receipts both verify (migration window), and
+        each hybrid receipt still verifies under BOTH components.
     """
     verdict = CrossOrgVerdict()
 
@@ -464,12 +516,46 @@ def verify_receipt_cross_org(
     verdict.key_id = min(kids)
     verdict.issuer = records[verdict.key_id].issuer
 
+    # -- the PQ leg: resolve every declared ML-DSA-65 key the same way ------
+    # The registry is the anchor (dual-key publish); explicit pq_public_keys
+    # are the audit-pack style alternative. A declared pqk that resolves
+    # through neither is an unknown PQ key: named refusal, fail-closed,
+    # before any signature runs.
+    pq_keys: dict[str, bytes | str] = dict(pq_public_keys or {})
+    for pqk in sorted(_envelope_pqks(envelopes)):
+        if pqk in pq_keys:
+            continue
+        resolved = reg.resolve_pq_key(pqk)
+        if resolved is None:
+            # Unknown and revoked PQ keys are SEPARATE named refusals, the
+            # mirror of the classical key resolution above; both fail closed.
+            rec = reg.resolve(pqk)
+            if rec is not None and rec.revoked:
+                verdict.revoked = True
+                return _refuse(
+                    [
+                        f"agent ML-DSA key {pqk} is revoked in the registry"
+                        + (f" (reason: {rec.revoked_reason})" if rec.revoked_reason else "")
+                    ],
+                    verdict,
+                )
+            return _refuse(
+                [f"agent ML-DSA key {pqk} is not in the registry (unknown PQ issuer)"],
+                verdict,
+            )
+        pq_keys[pqk] = resolved
+
     # -- the receipt leg: the same verifier an auditor runs -----------------
     caps, stmt_refusal = _published_statements(records, verdict)
     if stmt_refusal:
         return _refuse(stmt_refusal, verdict)
     report = _run_provenance_leg(
-        ProvenanceVerifier(public_keys=public_keys, capabilities=caps or None),
+        ProvenanceVerifier(
+            public_keys=public_keys,
+            capabilities=caps or None,
+            pq_public_keys=pq_keys or None,
+            require_pq=require_pq,
+        ),
         envelopes,
     )
     _classify_scope(verdict, report, caps, kids)
