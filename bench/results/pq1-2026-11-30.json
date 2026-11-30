@@ -1,0 +1,81 @@
+{
+  "bench": "pq1-receipt-bench",
+  "env": {
+    "python_path": "/home/craigamcw/Projects/raucle/.venv/bin/python",
+    "iterations_per_path": 1500,
+    "cryptography_version": "50.0.2",
+    "pq_profile": "raucle/pq1 ml-dsa-65 (FIPS 204) + Ed25519, AND semantics"
+  },
+  "results": {
+    "pq_sign_classical": {
+      "p50_us": 138.0,
+      "p99_us": 165.0,
+      "mean_us": 139.6,
+      "ceiling_ops_s": 7163.0
+    },
+    "pq_sign_hybrid": {
+      "p50_us": 1496.7,
+      "p99_us": 6578.8,
+      "mean_us": 1843.8,
+      "ceiling_ops_s": 542.0
+    },
+    "pq_emit_classical": {
+      "p50_us": 161.7,
+      "p99_us": 200.4,
+      "mean_us": 165.4,
+      "ceiling_ops_s": 6045.0
+    },
+    "pq_emit_hybrid": {
+      "p50_us": 1670.1,
+      "p99_us": 6718.6,
+      "mean_us": 2114.5,
+      "ceiling_ops_s": 473.0
+    },
+    "pq_verify_classical": {
+      "p50_us": 595.3,
+      "p99_us": 822.9,
+      "mean_us": 594.4,
+      "ceiling_ops_s": 1682.0
+    },
+    "pq_verify_hybrid": {
+      "p50_us": 1035.0,
+      "p99_us": 1537.8,
+      "mean_us": 1073.0,
+      "ceiling_ops_s": 932.0
+    },
+    "pq_store_append_classical": {
+      "p50_us": 11150.4,
+      "p99_us": 12542.7,
+      "mean_us": 11236.2,
+      "ceiling_ops_s": 89.0
+    },
+    "pq_store_append_hybrid": {
+      "p50_us": 10714.3,
+      "p99_us": 11716.8,
+      "mean_us": 8920.9,
+      "ceiling_ops_s": 112.0
+    },
+    "pq_receipt_size": {
+      "constants": {
+        "ed25519_signature_bytes": 64,
+        "ml_dsa_65_signature_bytes": 3309
+      },
+      "classical": {
+        "signature_slot_raw_bytes": 64,
+        "signature_slot_b64_chars": 86,
+        "jose_header_bytes": 116,
+        "jws_bytes": 631,
+        "envelope_line_bytes": 726
+      },
+      "hybrid": {
+        "signature_slot_raw_bytes": 3373,
+        "signature_slot_b64_chars": 4498,
+        "jose_header_bytes": 179,
+        "jws_bytes": 5127,
+        "envelope_line_bytes": 5222
+      },
+      "signature_slot_bytes_ratio": 52.7,
+      "envelope_line_bytes_ratio": 7.19
+    }
+  }
+}

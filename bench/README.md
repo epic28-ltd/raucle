@@ -35,6 +35,24 @@ throughput live in `docs/nfr/x5-performance-bench.md`. Results JSONs are
 committed per run date — record your machine honestly, never transplant
 numbers between machines.
 
+## pq1 receipt bench (post-quantum legs)
+
+The optional `--pq` mode runs the pq1 leg set: the same provenance path
+signed classically vs the `raucle/pq1` hybrid profile (Ed25519 **AND**
+ML-DSA-65). Legs: sign-only and end-to-end emit, verify of a one-receipt
+chain, receipt-store append, and the serialised receipt sizes it produces.
+
+```
+PYTHONPATH=. python bench/run_bench.py --pq --iter 1500 --json bench/results/pq1-<date>.json
+```
+
+On a runtime with no ML-DSA backend the run prints a payload with a named
+`skipped` reason and exits 0 — the X5 and k1 benches never depend on the
+PQ stack. Methodology, machine description and the recorded p50/p99 +
+byte sizes live in `docs/nfr/pq-bench-v1.md`; results JSONs are committed
+per run date (`bench/results/pq1-<date>.json`). The numbers inform the
+default-on decision gate; this bench does not set the policy.
+
 The async receipt sink's overflow contract (queue full ⇒ `ReceiptSinkOverflow`
 plus a Named `receipt_sink_overflow` event — never a silent drop) is tested
 in `tests/test_bench.py`. `bench/.tmp/` is scratch (per-run), gitignored.
