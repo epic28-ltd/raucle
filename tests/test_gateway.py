@@ -366,14 +366,15 @@ policies:
     def test_receipt_keeps_evaluated_rule_digest_across_reload(
         self, gateway_with_policies, monkeypatch
     ):
+        import json
         from pathlib import Path
+
+        from raucle.provenance import ProvenanceReceipt, ProvenanceVerifier
 
         gateway = gateway_with_policies
         tool = "lookup_balance"
         original_hash = gateway._policy_ruleset_hash(tool)
         original_check = gateway._gate.check
-        original_emit = gateway._emit_gate_receipt
-        receipt_contexts = []
 
         def check_then_reload(*args, **kwargs):
             decision = original_check(*args, **kwargs)
@@ -382,18 +383,22 @@ policies:
             assert gateway.reload_policies()["status"] == "ok"
             return decision
 
-        def capture_receipt(context):
-            receipt_contexts.append(context)
-            return original_emit(context)
-
         monkeypatch.setattr(gateway._gate, "check", check_then_reload)
-        monkeypatch.setattr(gateway, "_emit_gate_receipt", capture_receipt)
         result = gateway.check_tool_call(tool, {"account": "ACC-002"}, agent_id="agent:svc")
 
         assert result["decision"] == "allow"
         assert result["receipt_id"]
         assert gateway._policy_ruleset_hash(tool) != original_hash
-        assert receipt_contexts[-1].ruleset_override == original_hash
+        chain_path = Path(gateway.config.receipt_store)
+        identity = gateway.gate_identity
+        report = ProvenanceVerifier(
+            public_keys={identity.key_id: identity.public_key_pem()}
+        ).verify_chain(chain_path)
+        assert report.valid, report
+        envelope = json.loads(chain_path.read_text().splitlines()[-1])
+        receipt = ProvenanceReceipt.from_jws(envelope["jws"], strict=True)
+        assert receipt.receipt_hash == result["receipt_id"]
+        assert receipt.ruleset_hash == original_hash
 
     def test_expired_token_signer_failure_denies_without_stale_token(
         self, gateway_with_policies, monkeypatch
