@@ -64,7 +64,11 @@ constant time. A missing or wrong authenticator is a named 401 refusal
 and nothing is appended; a sent-at that is not an integer is a named 401;
 a sent-at outside the accepted clock-skew window (default plus or minus
 300 seconds) is a named 400 `stale_timestamp` and burns no nonce record.
-The secret never enters argv, a config document or a receipt. Because the
+Submit bodies must have one positive decimal Content-Length of at most
+16 MiB; ambiguous framing, transfer encoding, incomplete bodies and larger
+submissions are refused before enqueue. Deployments with larger receipts
+must account for this limit. The secret never enters argv, a config document
+or a receipt. Because the
 timestamp is under the HMAC, a captured request cannot be re-signalled
 into a fresh-looking one.
 
@@ -80,7 +84,9 @@ single-host only, like `SqliteReplayStore`: one file, one writer sidecar
 process, its own namespace separate from any handshake replay keys.
 Consumed nonces survive a sidecar restart. Retention of consumed records
 defaults to forever; a configured `retention_seconds` must be at least
-twice the skew window (enforced at boot), and expiry is then honest:
+twice the skew window (enforced at boot and on manual purge). Records
+at the inclusive timestamp boundary are retained until the next second;
+expiry is then honest:
 within retention a replay is the duplicate answer, beyond it the
 HMAC-bound sent-at window still refuses it, so a captured submit is never
 appended a second time. If the nonce store cannot serve a decision, the

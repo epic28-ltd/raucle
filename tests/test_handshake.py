@@ -711,3 +711,25 @@ def test_replay_store_does_not_misclassify_storage_constraint_as_replay(tmp_path
     assert store.consume("issuer:token:nonce") is True
     assert store.consume("issuer:token:nonce") is False
     store.close()
+
+
+@pytest.mark.parametrize("retention", [0, -1, True, 1.5, "60"])
+def test_replay_store_rejects_invalid_retention(tmp_path, retention):
+    from raucle.replay_store import SqliteReplayStore
+
+    with pytest.raises(ValueError, match="retention_seconds"):
+        SqliteReplayStore(tmp_path / "replay.sqlite3", retention_seconds=retention)
+
+
+@pytest.mark.parametrize("cutoff", [0, -1, True, 1.5, 59])
+def test_replay_store_purge_cannot_shorten_retention(tmp_path, cutoff):
+    from raucle.replay_store import SqliteReplayStore
+
+    store = SqliteReplayStore(tmp_path / "replay.sqlite3", retention_seconds=60)
+    try:
+        assert store.consume("key")
+        with pytest.raises(ValueError):
+            store.purge_expired(older_than_seconds=cutoff)
+        assert not store.consume("key")
+    finally:
+        store.close()

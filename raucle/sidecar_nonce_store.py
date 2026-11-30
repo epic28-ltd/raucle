@@ -120,9 +120,11 @@ class SidecarSubmitNonceStore:
         skew_seconds: int = 300,
         retention_seconds: int | None = None,
     ) -> None:
-        if skew_seconds < 1:
+        if type(skew_seconds) is not int or skew_seconds < 1:
             raise ValueError("skew_seconds must be a positive number of seconds")
-        if retention_seconds is not None and retention_seconds < 2 * skew_seconds:
+        if retention_seconds is not None and (
+            type(retention_seconds) is not int or retention_seconds < 2 * skew_seconds
+        ):
             raise ValueError(
                 "retention_seconds must be at least twice the clock-skew window "
                 f"({2 * skew_seconds} s here): within retention a replay is refused "
@@ -202,7 +204,7 @@ class SidecarSubmitNonceStore:
         try:
             with self._lock:
                 self._conn.execute(
-                    "DELETE FROM submit_nonces WHERE consumed_at <= ?",
+                    "DELETE FROM submit_nonces WHERE consumed_at < ?",
                     (_now() - self._retention_seconds,),
                 )
         except sqlite3.Error:
@@ -225,9 +227,12 @@ class SidecarSubmitNonceStore:
                 "purge_expired requires older_than_seconds when the store has no "
                 "retention window; a consumed submit nonce must not be forgotten silently"
             )
+        minimum = max(2 * self._skew_seconds, self._retention_seconds or 0)
+        if type(cutoff) is not int or cutoff < minimum:
+            raise ValueError("purge cannot shorten the submit nonce retention window")
         with self._lock:
             cursor = self._conn.execute(
-                "DELETE FROM submit_nonces WHERE consumed_at <= ?", (_now() - cutoff,)
+                "DELETE FROM submit_nonces WHERE consumed_at < ?", (_now() - cutoff,)
             )
         return cursor.rowcount
 
