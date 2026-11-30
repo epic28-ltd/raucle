@@ -101,12 +101,20 @@ def export_passports(
     issuer: str,
     out_dir: str | Path,
     ttl_seconds: int | None = None,
+    quantum: bool = False,
 ) -> list[dict[str, Any]]:
     """Export every capability statement in an audit pack as a passport.
 
     Uses `raucle.passport.issue_passport` verbatim — the issuer key must be
     published to the shared `TrustRegistry` before any verifier can resolve it
     (fail-closed, per `verify_passport`).
+
+    With `quantum=True` the issuer signer must be a
+    `raucle.pq.HybridRecordSigner` and every exported passport carries the
+    hybrid (pq1) ML-DSA-65 issuer component (`issuer_pq_key_id` +
+    `issuer_pq_signature`, the same canonical body covered by BOTH keys).
+    The issuer's PQ key must then be published with
+    `TrustRegistry.publish_pq_key` for verifiers to resolve it.
 
     Returns the written passport dicts (each with the optional `chain_linkage`
     annotation when the pack carries a receipt chain).
@@ -126,7 +134,11 @@ def export_passports(
     written: list[dict[str, Any]] = []
     for stmt in statements:
         passport = issue_passport(
-            stmt, issuer_signer=issuer_signer, issuer=issuer, ttl_seconds=ttl_seconds
+            stmt,
+            issuer_signer=issuer_signer,
+            issuer=issuer,
+            ttl_seconds=ttl_seconds,
+            quantum=quantum,
         )
         d = passport.to_dict()
         if linkage is not None:
@@ -170,12 +182,46 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--issuer-key-pem", required=True, help="PEM file with the ISSUER private key (Ed25519)"
     )
+    ap.add_argument(
+        "--issuer-pq-key-pem",
+        help="ML-DSA-65 issuer private key PEM file; when set the passports are "
+        "emitted hybrid (Ed25519 + ML-DSA-65, the raucle/pq1 profile)",
+    )
     args = ap.parse_args(argv or sys.argv[1:])
 
-    signer = Ed25519Signer.from_pem(Path(args.issuer_key_pem).read_bytes())
-    written = export_passports(
-        args.pack_dir, issuer_signer=signer, issuer=args.issuer, out_dir=args.out_dir
-    )
+    from raucle.pq import HybridRecordSigner, PQUnavailable, pq_available, pq_private_key_from_pem
+
+    signer: Any = Ed25519Signer.from_pem(Path(args.issuer_key_pem).read_bytes())
+    quantum = False
+    if args.issuer_pq_key_pem:
+        if not pq_available():
+            print(
+                "error: ML-DSA is unavailable in this runtime; install "
+                "'cryptography>=48' built with AWS-LC (raucle's [pq] extra) "
+                "for hybrid passports",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            pq_private = pq_private_key_from_pem(
+                Path(args.issuer_pq_key_pem).read_text(encoding="utf-8")
+            )
+        except (PQUnavailable, OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        signer = HybridRecordSigner(signer, pq_private)
+        quantum = True
+    try:
+        written = export_passports(
+            args.pack_dir,
+            issuer_signer=signer,
+            issuer=args.issuer,
+            out_dir=args.out_dir,
+            quantum=quantum,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     for w in written:
         print(f"wrote {w['_path']} (agent {w['statement'].get('agent_id', '')})")
     return 0
