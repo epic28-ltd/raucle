@@ -61,6 +61,27 @@ post-quantum position to the standard migration frameworks.
   bundles the ML-DSA keys into the self-contained evidence pack;
   `audit-pack verify` re-verifies the hybrid chain fully offline and
   enforces the pack's own `require_pq` declaration.
+- **Agent passports**: `issue_passport(..., quantum=True)` with a
+  `HybridRecordSigner` issuer countersigns the passport with BOTH keys over
+  the same canonical body (the classical half is byte-identical to a v1
+  passport); `verify_passport(pq_public_keys=...)` verifies both components
+  fail-closed against the registry's dual-key publish/resolve or an explicit
+  key map, `raucle passport issue --issuer-pq-key` and
+  `raucle passport verify --require-pq` expose both modes, and
+  `tools/passport_export` emits hybrid passports with `--issuer-pq-key-pem`.
+- **Receipt segment seals**: a `SegmentedReceiptStore` whose seal identity is
+  a `HybridRecordSigner` writes `pq_key_id` + `pq_signature` into the
+  ``.meta`` sidecar (both signatures over the canonical meta bytes); chain
+  segments keep the pure `{receipt_hash, jws}` envelope, and
+  `verify_seal_meta(pq_public_keys=..., require_pq=...)` verifies both
+  components offline.
+- **Operator policy seals**: `raucle policy seal --pq-key` writes the hybrid
+  ``.meta`` sidecar; `verify_bytes(pq_public_keys=..., require_pq=...)` (and
+  `raucle policy seal verify --pq-pubkeys ... --require-pq`) verifies both
+  signatures over the sealed file bytes, with the ML-DSA keys configured via
+  `RAUCLE_POLICY_SEAL_PQ_PUBLIC_KEY`. The closed sidecar field set now
+  admits exactly `pq_key_id` + `pq_signature`; every other unknown field
+  still refuses.
 - **A2A handoffs**: `emit_handoff(..., hybrid=HybridSigner.from_ed25519(...))`
   emits the `agent_handoff` receipt under `raucle/pq1` (both signature
   components in the single-segment Compact slot, `pqk` pinned in the
@@ -91,6 +112,9 @@ post-quantum position to the standard migration frameworks.
 | Trust registry | **Hybrid shipped** (dual-key publish/resolve; hybrid operator signatures; issuer PQ keys coexist with classical by design) | Registry sync protocols |
 | Capability tokens | **Hybrid shipped** (issuer pq_private; mint(quantum=True); gate verifies both, fail-closed) | Policy DSL emission |
 | Audit packs | **Hybrid shipped** (`audit-pack build --pq-pubkeys ... --require-pq`; offline verify enforces what the pack declares) | Regulator bundle tooling |
+| Agent passports | **Hybrid shipped** (`issue_passport(quantum=True)` with a HybridRecordSigner issuer; verify_passport checks both components, fail-closed; require_pq strict mode; export tool opt-in) | Registry sync protocols carry the PQ key automatically |
+| Receipt segment seals | **Hybrid shipped** (`.meta` sidecar gains pq_key_id + pq_signature under a HybridRecordSigner; chain segments unchanged) | Gateway boot wiring for a hybrid seal identity |
+| Operator policy seals | **Hybrid shipped** (`policy seal --pq-key`; verify_bytes with pq_public_keys/require_pq; RAUCLE_POLICY_SEAL_PQ_PUBLIC_KEY resolver) | Gateway boot wiring for hybrid control-plane seals |
 | A2A handoffs | **Hybrid shipped** (opt-in `hybrid=` emission; dual-key issuer card; `verify_handoff(require_pq=True, ...)` refuses classical-only handoffs) | Gateway-attached verification paths |
 | Cross-org verification | **Hybrid shipped** (registry dual-key resolve or explicit `pq_public_keys`; `require_pq` strict mode; the browser X2 page still denies pq1 receipts, no in-browser ML-DSA) | ML-DSA support in the browser verifier |
 | KMS/HSM signers | Local ML-DSA keys | AWS KMS/Azure Key Vault as providers ship ML-DSA |
@@ -106,8 +130,16 @@ post-quantum position to the standard migration frameworks.
   (`raucle/pq2`) and deliberately not shipped to avoid premature
   surface area.
 - A runtime without ML-DSA support cannot verify pq1 receipts; the
-  verifier raises `PQUnavailable` rather than silently downgrading.
-  The same holds on the A2A and cross-org verify paths added here.
+  verifier raises `PQUnavailable` rather than silently downgrading. For the
+  record-form surfaces (passports, capability tokens, seal sidecars) the
+  same runtime gap surfaces as a named refusal or a raised `PQUnavailable`,
+  never a classical pass. The same holds on the A2A and cross-org
+  verify paths.
+- The named-field hybrid surfaces (passports and the seal sidecars, like
+  capability tokens) cannot distinguish a field-stripped hybrid artefact
+  from a classically signed one in-band: the classical half verifies on its
+  own. `require_pq` is the closure and must be pinned out of band by the
+  verifier's operator.
 - The browser X2 verifier page still refuses pq1 receipts fail-closed
   (WebCrypto offers no ML-DSA); the Python library verifies them and the
   page's refusal is a named runtime limit, never a partial pass.

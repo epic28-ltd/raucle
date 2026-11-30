@@ -64,6 +64,40 @@ then enforces the agent's declared scope.
 Revoking the issuer's key in the registry invalidates every passport it signed,
 everywhere, with no per-passport coordination.
 
+## Hybrid (post-quantum) issuance, opt-in
+
+The [`raucle/pq1` profile](../security/quantum-readiness.md) can countersign a
+passport with BOTH Ed25519 and ML-DSA-65 (FIPS 204) over the same canonical
+body. Validity is the AND of both signatures: an attacker must break both
+constructions. Emission is opt-in and the classical signature is byte-identical
+to a v1 passport, so nothing already issued changes.
+
+```bash
+# The org publishes its ML-DSA-65 key beside its Ed25519 key, then issues hybrid
+raucle passport issue agent-statement.json \
+  --issuer-key org.key.pem --issuer-pq-key org.mldsa.key.pem \
+  --issuer "Org X" --ttl 2592000 --out agent.passport.json
+```
+
+```python
+from raucle.pq import HybridRecordSigner
+from raucle.passport import issue_passport, verify_passport
+
+registry.publish_pq_key(pq_public_key_pem, issuer="Org X")  # beside publish()
+
+passport = issue_passport(agent.statement, quantum=True, issuer="Org X",
+    issuer_signer=HybridRecordSigner(org_signer, pq_private))
+v = verify_passport(passport.to_dict(), registry=shared_registry)  # needs both halves
+```
+
+Verification resolves the ML-DSA-65 key from the registry (`publish_pq_key`) or
+from a `pq_public_keys` map, and refuses by name when the declared PQ component
+cannot be checked. `verify_passport(..., require_pq=True)` is the quantum-strict
+mode: a passport with no ML-DSA-65 issuer component is refused, so a stripped
+hybrid passport cannot pass a verifier that was promised hybrid passports. A
+runtime without ML-DSA raises `PQUnavailable` for a hybrid passport, which is
+distinct from a bad-passport verdict.
+
 ---
 
 Built on the [Trust Registry](10-trust-registry.md) (P1) and the existing

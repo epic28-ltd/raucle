@@ -33,6 +33,19 @@ each ``.meta`` carries ``key_id`` plus a base64 Ed25519 ``signature`` over
 the canonical meta bytes, checked offline by ``verify_seal_meta``; with no
 seal identity configured the meta records ``unsigned: true`` instead -
 anonymous sealing is never presented as signed.
+
+Quantum-ready seals (``raucle/pq1``, additive): when the seal identity is a
+:class:`raucle.pq.HybridRecordSigner`, each ``.meta`` carries BOTH
+signatures over the same canonical meta bytes - ``key_id`` +
+``signature`` (Ed25519, unchanged shapes) plus ``pq_key_id`` +
+``pq_signature`` (ML-DSA-65, FIPS 204). Verification enforces the AND of
+both: a meta declaring ``pq_key_id`` is verified only when its ML-DSA-65
+component verifies against a supplied ``pq_public_keys`` map, unknown/
+missing PQ keys fail closed, ``require_pq=True`` refuses a classical-only
+seal, and an oversize or truncated PQ signature is refused by name. Chain
+segments stay pure ``{"receipt_hash", "jws"}`` envelopes: no PQ field ever
+enters a segment file, the seal metadata never leaves the ``.meta``
+sidecar.
 """
 
 from __future__ import annotations
@@ -55,10 +68,18 @@ _DEFAULT_SEGMENT_BYTES = 64 * 1024 * 1024  # 64 MiB
 #: Meta keys recording the seal's trust state (signed seal).
 _SIGNATURE_KEY = "signature"
 _KEY_ID_KEY = "key_id"
+#: Meta keys recording the seal's ML-DSA-65 component (pq1 hybrid seal;
+#: absent on classical seals, never inside a segment file).
+_PQ_KEY_ID_KEY = "pq_key_id"
+_PQ_SIGNATURE_KEY = "pq_signature"
 #: Meta key recording an anonymous seal (no seal identity configured).
 _UNSIGNED_KEY = "unsigned"
-#: The one field the seal signature must never cover: itself.
-_SIGNATURE_SELF_FIELD = "signature"
+#: The fields the seal signature must never cover: the signature itself
+#: and the two PQ component fields. Sign and verify feed the same
+#: exclusion set, so the covered material is byte-identical; classical
+#: metas carry none of the PQ fields, so the exclusion changes nothing
+#: for them (backward compatibility for every existing sidecar).
+_SIGNATURE_SELF_FIELDS = frozenset({_SIGNATURE_KEY, _PQ_KEY_ID_KEY, _PQ_SIGNATURE_KEY})
 
 
 class SegmentedReceiptStore:
@@ -76,7 +97,10 @@ class SegmentedReceiptStore:
         ``public_key_pem()`` and a ``key_id`` (:class:`raucle.audit.Ed25519Signer`
         or the KMS signers satisfy this). When configured, every seal meta
         carries ``key_id`` plus an Ed25519 ``signature`` over the canonical
-        meta bytes; when not configured, the meta records ``unsigned: true``.
+        meta bytes; a :class:`raucle.pq.HybridRecordSigner` additionally
+        writes ``pq_key_id`` + ``pq_signature`` (the pq1 hybrid seal, dual
+        keys, AND verification, see ``verify_seal_meta``); when not
+        configured, the meta records ``unsigned: true``.
     """
 
     def __init__(
@@ -356,7 +380,13 @@ class SegmentedReceiptStore:
 
     def _build_seal_meta(self, name: str, receipt_count: int, last_hash: str) -> dict[str, Any]:
         """The trust-honest seal meta: ``key_id`` + ``signature`` under a
-        configured seal signer, ``unsigned: true`` without."""
+        configured seal signer, ``unsigned: true`` without.
+
+        A :class:`raucle.pq.HybridRecordSigner` seal identity writes the
+        pq1 hybrid form: ``pq_key_id`` + ``pq_signature`` alongside the
+        classical fields, BOTH signatures over the same canonical meta
+        bytes. A segment's own file never changes shape.
+        """
         import time as _time
 
         meta = {
@@ -367,9 +397,24 @@ class SegmentedReceiptStore:
         }
         if self._seal_signer is not None:
             meta[_KEY_ID_KEY] = _seal_signer_key_id(self._seal_signer)
-            meta[_SIGNATURE_KEY] = base64.b64encode(
-                self._seal_signer.sign(_seal_meta_canonical_bytes(meta))
-            ).decode("ascii")
+            try:
+                from raucle.pq import HybridRecordSigner
+
+                hybrid = isinstance(self._seal_signer, HybridRecordSigner)
+            except ImportError:  # pragma: no cover - raucle.pq always imports
+                hybrid = False
+            if hybrid:
+                # Both signatures over the SAME canonical meta bytes the
+                # classical seal signs; the canonical form excludes the
+                # signature fields themselves (see _seal_meta_canonical_bytes).
+                sigs = self._seal_signer.sign_record(_seal_meta_canonical_bytes(meta))
+                meta[_SIGNATURE_KEY] = sigs["signature"]
+                meta[_PQ_KEY_ID_KEY] = sigs["pq_key_id"]
+                meta[_PQ_SIGNATURE_KEY] = sigs["pq_signature"]
+            else:
+                meta[_SIGNATURE_KEY] = base64.b64encode(
+                    self._seal_signer.sign(_seal_meta_canonical_bytes(meta))
+                ).decode("ascii")
         else:
             meta[_UNSIGNED_KEY] = True
         return meta
@@ -462,11 +507,15 @@ def _is_writable(path: Path) -> bool:
 
 def _seal_meta_canonical_bytes(meta: dict[str, Any]) -> bytes:
     """Canonical bytes the seal signature covers: the meta WITHOUT the
-    ``signature`` field itself (the key id IS covered), JSON with sorted
-    keys and compact separators, UTF-8 encoded. Sign and verify feed the
-    same helper, so the covered material is byte-identical by construction.
+    ``signature`` field itself (the key id IS covered; a pq1 hybrid seal's
+    ``pq_key_id``/``pq_signature`` are excluded too, since the ML-DSA-65
+    signature covers the same material), JSON with sorted keys and compact
+    separators, UTF-8 encoded. Sign and verify feed the same helper, so
+    the covered material is byte-identical by construction. Classical
+    metas carry none of the excluded PQ fields, so this is unchanged for
+    every pre-hybrid sidecar (backward compatibility).
     """
-    core = {k: v for k, v in meta.items() if k != _SIGNATURE_SELF_FIELD}
+    core = {k: v for k, v in meta.items() if k not in _SIGNATURE_SELF_FIELDS}
     return json.dumps(core, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode(
         "utf-8"
     )
@@ -503,7 +552,12 @@ class SealMetaVerdict:
     reason: str | None = None
 
 
-def verify_seal_meta(meta: dict[str, Any], public_key: bytes | None = None) -> SealMetaVerdict:
+def verify_seal_meta(
+    meta: dict[str, Any],
+    public_key: bytes | None = None,
+    pq_public_keys: dict[str, Any] | None = None,
+    require_pq: bool = False,
+) -> SealMetaVerdict:
     """Verify a seal meta's signature over its canonical meta bytes.
 
     Reports the seal's state by name, never silently:
@@ -516,7 +570,17 @@ def verify_seal_meta(meta: dict[str, Any], public_key: bytes | None = None) -> S
     * a signed meta needs the sealing signer's Ed25519 public key as PEM
       bytes; without the key the verdict is named, not silent,
     * a signature that does not verify (tampered counts, hash or key id,
-      or a wrong key) fails with a named reason.
+      or a wrong key) fails with a named reason,
+    * a **pq1 hybrid** seal (a meta carrying ``pq_key_id``) also needs its
+      ML-DSA-65 component: ``pq_public_keys`` maps the declared id to an
+      ML-DSA-65 public key (object, PEM bytes or PEM string) the meta is
+      verified against, an unknown id, a missing ``pq_signature``, a
+      signature of any length other than 3309 bytes, or a failed
+      verification is a NAMED ``verified=False`` verdict (fail-closed),
+    * ``require_pq=True`` (quantum-strict verifiers) refuses a classical
+      seal meta: a meta with no ``pq_key_id`` reports ``verified=False``
+      with a named reason, so a field-stripped hybrid seal cannot be
+      presented as complete.
 
     Consumers must treat a ``verified`` False as untrusted seal metadata;
     nothing here upgrades evidence.
@@ -533,6 +597,14 @@ def verify_seal_meta(meta: dict[str, Any], public_key: bytes | None = None) -> S
             verified=False,
             unsigned=True,
             reason="seal meta carries no seal signature fields (unsigned seal)",
+        )
+    if require_pq and not meta.get(_PQ_KEY_ID_KEY):
+        return SealMetaVerdict(
+            verified=False,
+            unsigned=False,
+            reason="require_pq: seal meta carries no ML-DSA-65 component "
+            "(a field-stripped hybrid seal, or a classical seal presented "
+            "to a quantum-strict verifier)",
         )
     if public_key is None:
         return SealMetaVerdict(
@@ -560,4 +632,81 @@ def verify_seal_meta(meta: dict[str, Any], public_key: bytes | None = None) -> S
             reason="seal meta signature does not verify over the canonical meta "
             "bytes (tampered meta or wrong key)",
         )
+    pq_reason = _seal_meta_pq_reason(meta, pq_public_keys)
+    if pq_reason is not None:
+        return SealMetaVerdict(verified=False, unsigned=False, reason=pq_reason)
     return SealMetaVerdict(verified=True, unsigned=False, reason=None)
+
+
+def _seal_meta_pq_reason(meta: dict[str, Any], pq_public_keys: dict[str, Any] | None) -> str | None:
+    """The ML-DSA-65 component gate of :func:`verify_seal_meta`.
+
+    Returns the named failure reason, or ``None`` when the meta carries no
+    PQ component (a classical seal: classical verdict alone) or its
+    ML-DSA-65 signature verifies over the same canonical meta bytes.
+    """
+    pq_key_id = meta.get(_PQ_KEY_ID_KEY)
+    if not pq_key_id:
+        return None
+    if not isinstance(pq_key_id, str):
+        return f"seal meta field '{_PQ_KEY_ID_KEY}' is malformed (must be a string)"
+    pq_pem = (pq_public_keys or {}).get(pq_key_id)
+    if pq_pem is None:
+        return (
+            f"seal meta declares pq_key_id {pq_key_id!r} but no ML-DSA-65 public keys "
+            "were supplied (pq_public_keys); the hybrid seal cannot be verified "
+            "(fail-closed)"
+        )
+    from raucle.pq import ML_DSA_65_SIG_LEN
+
+    pq_sig_b64 = meta.get(_PQ_SIGNATURE_KEY)
+    if not isinstance(pq_sig_b64, str) or not pq_sig_b64:
+        return (
+            f"seal meta declares pq_key_id {pq_key_id!r} but carries no "
+            f"'{_PQ_SIGNATURE_KEY}' field (fail-closed)"
+        )
+    try:
+        pq_sig = base64.b64decode(pq_sig_b64, validate=True)
+    except ValueError:
+        # binascii.Error subclasses ValueError: one catch covers both
+        return f"seal meta field '{_PQ_SIGNATURE_KEY}' is not valid base64"
+    if len(pq_sig) != ML_DSA_65_SIG_LEN:
+        return (
+            f"ML-DSA-65 seal signature must be {ML_DSA_65_SIG_LEN} bytes, got "
+            f"{len(pq_sig)} (oversized or truncated hybrid seal)"
+        )
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mldsa as _mldsa
+
+        if isinstance(pq_pem, _mldsa.MLDSA65PublicKey):
+            pq_key = pq_pem
+        else:
+            from raucle.pq import pq_public_key_from_pem
+
+            pq_key = pq_public_key_from_pem(
+                pq_pem.decode("ascii") if isinstance(pq_pem, bytes) else str(pq_pem)
+            )
+    except Exception as exc:
+        from raucle.pq import PQUnavailable
+
+        if isinstance(exc, PQUnavailable):
+            return (
+                "seal meta PQ verification unavailable: ML-DSA is not available "
+                f"in this runtime (PQUnavailable: {exc})"
+            )
+        return (
+            f"the configured ML-DSA-65 seal verification key for pq_key_id "
+            f"{pq_key_id!r} could not be loaded: {type(exc).__name__}"
+        )
+    from cryptography.exceptions import InvalidSignature
+
+    try:
+        pq_key.verify(pq_sig, _seal_meta_canonical_bytes(meta))
+    except (InvalidSignature, ValueError):
+        return (
+            "seal meta's ML-DSA-65 signature does not verify over the canonical "
+            "meta bytes (tampered meta or wrong PQ key)"
+        )
+    except Exception as exc:
+        return f"seal meta's ML-DSA-65 verification failed: {type(exc).__name__}"
+    return None
