@@ -226,14 +226,17 @@ def run_regression(
     _validate_policy(policy_bytes)
     scenarios = _parse_scenarios(scenarios_bytes)
     manifest, manifest_bytes = _load_suite_manifest()
-    engine_version = importlib.metadata.version("raucle")
-    dependency_versions = {
-        "raucle": engine_version,
-        "PyYAML": importlib.metadata.version("PyYAML"),
-        "cryptography": importlib.metadata.version("cryptography"),
-        "cffi": importlib.metadata.version("cffi"),
-        "pycparser": importlib.metadata.version("pycparser"),
-    }
+    try:
+        engine_version = importlib.metadata.version("raucle")
+        dependency_versions = {
+            "raucle": engine_version,
+            "PyYAML": importlib.metadata.version("PyYAML"),
+            "cryptography": importlib.metadata.version("cryptography"),
+            "cffi": importlib.metadata.version("cffi"),
+            "pycparser": importlib.metadata.version("pycparser"),
+        }
+    except importlib.metadata.PackageNotFoundError as exc:
+        raise RegressionEnvironmentError("dependency_unavailable") from exc
 
     from raucle.gateway import GatewayConfig, RaucleGateway
 
@@ -388,18 +391,21 @@ def _write_target(path: str | Path) -> Path:
     destination = Path(path).expanduser().resolve()
     if destination == Path(destination.root) or destination == Path.home():
         raise RegressionInputError("output_forbidden_path")
+    if destination.is_dir():
+        raise RegressionInputError("output_unavailable")
     return destination
 
 
 def _write_report(path: str | Path, report: dict[str, Any]) -> None:
     destination = _write_target(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_suffix(destination.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(destination)
+    with tempfile.TemporaryDirectory(prefix=".raucle-report-", dir=destination.parent) as scratch:
+        temporary = Path(scratch) / "report.json"
+        temporary.write_text(
+            json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        temporary.replace(destination)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -428,23 +434,12 @@ def main(argv: list[str] | None = None) -> int:
             scenarios_bytes,
             engine_commit=args.engine_commit,
         )
-        _write_report(report_path, report)
-        print(
-            f"Raucle policy regression {report['status']}: "
-            f"{report['summary']['passed']}/{report['summary']['total']} scenarios passed "
-            f"(policy sha256:{report['policy_sha256']})"
-        )
-        return 0 if report["status"] == "passed" else 1
     except RegressionInputError as exc:
         report = _error_report(args.engine_commit, str(exc), [])
-        _write_report(report_path, report)
         print(f"Raucle policy regression refused: {exc}", file=sys.stderr)
-        return 2
     except RegressionEnvironmentError as exc:
         report = _error_report(args.engine_commit, str(exc), [])
-        _write_report(report_path, report)
         print("Raucle policy regression failed: dependency_unavailable", file=sys.stderr)
-        return 2
     except RegressionExecutionError as exc:
         report = _error_report(
             args.engine_commit,
@@ -455,14 +450,25 @@ def main(argv: list[str] | None = None) -> int:
             engine_version=exc.engine_version,
             dependency_versions=exc.dependency_versions,
         )
-        _write_report(report_path, report)
         print("Raucle policy regression failed: engine_error", file=sys.stderr)
-        return 2
     except Exception:
         report = _error_report(args.engine_commit, "engine_error", [])
-        _write_report(report_path, report)
         print("Raucle policy regression failed: engine_error", file=sys.stderr)
+
+    try:
+        _write_report(report_path, report)
+    except (OSError, RegressionInputError):
+        print("Raucle policy regression failed: output_unavailable", file=sys.stderr)
         return 2
+
+    if report["status"] == "error":
+        return 2
+    print(
+        f"Raucle policy regression {report['status']}: "
+        f"{report['summary']['passed']}/{report['summary']['total']} scenarios passed "
+        f"(policy sha256:{report['policy_sha256']})"
+    )
+    return 0 if report["status"] == "passed" else 1
 
 
 if __name__ == "__main__":
