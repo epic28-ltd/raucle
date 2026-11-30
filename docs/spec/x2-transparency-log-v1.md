@@ -49,6 +49,36 @@ head immediately. The checkpoint is a compact JWS, Ed25519:
 In this v1 profile `epoch == size`: each append closes one epoch, numbered by the
 chain size it closed. Unknown header or payload fields are refused, never ignored.
 
+### The hybrid epoch checkpoint (raucle/pq1)
+
+A hybrid checkpoint is the same compact JWS with the pq1 additive extension,
+exactly mirroring the pq1 receipt profile (docs/spec/provenance/v1/pq1-hybrid.md):
+
+- the header additionally pins `"raucle/pq1": "ml-dsa-65"`, adds the profile to
+  the crit list (so a hybrid checkpoint's crit is exactly
+  `["raucle/v1", "raucle/pq1"]`) and carries `"pqk"`, the 16-hex ML-DSA-65 key
+  id (first 16 hex chars of sha256 over the raw public key bytes). The `pqk`
+  extension and the profile entry may only travel together: either one alone is
+  refused;
+- the single signature slot is ONE base64url segment over the constant-length
+  Ed25519 (64 byte) + ML-DSA-65 (3309 byte) signature concatenation, both
+  signatures over the same `header.payload` signing input as the classical
+  checkpoint. Constant lengths frame the split, so the checkpoint stays a
+  conformant three-segment JWS and the hybrid slot fits the checkpoint byte
+  bound with room to spare;
+- a verifier recomputes BOTH checks: the Ed25519 half against the pinned
+  operator Ed25519 key and the ML-DSA-65 half against the pinned
+  `pq_public_keys` (`pq_key_id -> PEM`, mirroring `ProvenanceVerifier`), with
+  the pinned PQ key's derived id held to the header's `pqk`. Unknown key ids,
+  missing keys, tampered components and oversized checkpoints refuse as
+  `LOG-BAD-SIGNATURE`; `require_pq=True` refuses any profile-less checkpoint in
+  the proof (both checkpoints must be hybrid); a runtime without ML-DSA raises
+  `PQUnavailable` rather than passing a hybrid checkpoint classically.
+
+Emission of hybrid checkpoints is the operator half (raucle-cloud), signed over
+the checkpoint signing input with the same constant-length-concatenation
+primitive the receipts use; the OSS side verifies and pins the wire shape.
+
 ## The proof surfaces (output contracts)
 
 The operator serves three surfaces; the verifier consumes these fields of each:
@@ -75,7 +105,9 @@ The operator serves three surfaces; the verifier consumes these fields of each:
    key riding the proof is convenience material for humans, never verification
    input: a proof verified against its own key would be self-attested. Pinning the
    key out of band is the trust anchor, the same doctrine the audit-pack verifier
-   documents.
+   documents. A hybrid checkpoint (the raucle/pq1 profile) additionally verifies
+   its ML-DSA-65 component against the pinned `pq_public_keys`, as described
+   above; `require_pq=True` refuses every profile-less checkpoint in the proof.
 5. Check the head bindings: the last entry's hash is the head the checkpoint
    signs, the stated size matches, the checkpoint's org matches.
 
@@ -94,7 +126,7 @@ the size and head hash the proof claims.
 |---|---|
 | `LOG-INCLUDED` / `LOG-CONSISTENT` | every check passed |
 | `LOG-MALFORMED` | the proof is not shaped like a proof: missing fields, bad digest shapes, bad sizes or ranges, entries that are not log entries |
-| `LOG-BAD-SIGNATURE` | the checkpoint cannot be verified: the signature fails against the pinned key, or the checkpoint does not follow the profile (typ, crit, header or payload field sets, epoch not equal to size, a non-Ed25519 pinned key) |
+| `LOG-BAD-SIGNATURE` | the checkpoint cannot be verified: the signature fails against the pinned key, or the checkpoint does not follow the profile (typ, crit, header or payload field sets, epoch not equal to size, a non-Ed25519 pinned key); on a hybrid checkpoint the ML-DSA-65 component is stripped, framed wrongly, pinned to an unknown key id, missing its keys or unverifiable |
 | `LOG-CHAIN-BROKEN` | the chain math fails: an entry does not bind its stated hash, linkage or contiguity breaks, the genesis link is misnamed, or (consistency) the segment does not grow from the signed old head |
 | `LOG-HEAD-MISMATCH` | a binding to the expected material fails: the expected org or digest differs, the stated head is not the segment's head, the segment does not reach the signed head |
 
