@@ -73,6 +73,29 @@ class TestSpecConformance:
                 f"vector {v['name']!r}: signature did not verify against the published public key"
             )
 
+    def test_public_verifier_accepts_published_chain(self, tmp_path):
+        from raucle.provenance import ProvenanceVerifier
+
+        data = json.loads(VECTORS_PATH.read_text())
+        chain_path = tmp_path / "published-chain.jsonl"
+        with chain_path.open("w", encoding="utf-8") as chain:
+            for vector in data["vectors"]:
+                chain.write(
+                    json.dumps(
+                        {
+                            "jws": vector["expected_jws"],
+                            "receipt_hash": vector["expected_receipt_hash"],
+                        }
+                    )
+                    + "\n"
+                )
+        verifier = ProvenanceVerifier(
+            public_keys={data["agent_key_id"]: data["public_key_pem"].encode("ascii")}
+        )
+        report = verifier.verify_chain(chain_path)
+        assert report.valid, report
+        assert report.receipt_count == len(data["vectors"])
+
     def test_verifier_rejects_all_invalid_receipt_vectors(self):
         """SPEC §6 (canonical byte-equality) + R10 (duplicate keys): every
         invalid_receipt_vector carries a VALID signature over non-canonical /
