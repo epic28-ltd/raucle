@@ -733,3 +733,52 @@ def test_replay_store_purge_cannot_shorten_retention(tmp_path, cutoff):
         assert not store.consume("key")
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("nonce", [123, "a" * 129, "line\nfeed", "\u00e9"])
+def test_malformed_nonce_never_consumes_replay(two_orgs, nonce):
+    reg, _iss_a, resp_b, token = two_orgs
+
+    class NoConsume:
+        def consume(self, _key):
+            pytest.fail("malformed nonce must not consume replay storage")
+
+    req = build_request(token, tool="transfer_funds", args={"to": "acct:b-co", "amount": 50})
+    req.nonce = nonce
+    result = accept_call(
+        req, registry=reg, responder_signer=resp_b, responder_id="org-b.gateway", replay=NoConsume()
+    )
+    assert not result.accepted
+    assert result.reason == "invalid request nonce"
+
+
+def test_invalid_signature_cannot_burn_legitimate_nonce(two_orgs, replay_store):
+    reg, _iss_a, resp_b, token = two_orgs
+    req = build_request(
+        token, tool="transfer_funds", args={"to": "acct:b-co", "amount": 50}, nonce="legitimate"
+    )
+    forged = HandshakeRequest.from_dict(req.to_dict())
+    forged.capability_token = dict(req.capability_token)
+    forged.capability_token["signature"] = "invalid"
+    kwargs = dict(
+        registry=reg, responder_signer=resp_b, responder_id="org-b.gateway", replay=replay_store
+    )
+    assert not accept_call(forged, **kwargs).accepted
+    assert accept_call(req, **kwargs).accepted
+    assert not accept_call(req, **kwargs).accepted
+
+
+def test_registry_outage_refuses_handshake_and_ack(two_orgs, replay_store, monkeypatch):
+    reg, _iss_a, resp_b, token = two_orgs
+    req = build_request(token, tool="transfer_funds", args={"to": "acct:b-co", "amount": 50})
+
+    def broken(_key):
+        raise OSError("registry unavailable")
+
+    monkeypatch.setattr(reg, "resolve", broken)
+    result = accept_call(
+        req, registry=reg, responder_signer=resp_b, responder_id="org-b.gateway", replay=replay_store
+    )
+    assert not result.accepted
+    assert result.reason == "trust registry unavailable (fail-closed)"
+    assert not verify_ack(result.ack_receipt, registry=reg, expected_request=req)[0]
