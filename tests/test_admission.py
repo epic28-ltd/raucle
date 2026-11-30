@@ -313,7 +313,6 @@ class TestGateAdmission:
         result = gw.check_tool_call("lookup_balance", {"account": "ACC-001"}, agent_id="agent:svc")
         assert result["decision"] == "allow"
 
-
     def test_enforcement_without_registry_refuses_at_gate(self, gw):
         gw.config.admission_enforce = True
         gw.config.agent_registry_file = ""
