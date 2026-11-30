@@ -69,7 +69,19 @@ Withholding (class standing alone): for the receipt chain it is resolvable-citat
 | audit hash chain, 512 events (full file) | 133,470 B | ~14.7 |
 | SCITT anchored head, 512 events (statement check) | 268 B | ~11.0 |
 
-Reading, honestly labelled as one host's single run: at these scales the linear hosted-log proofs stay within a couple of multiples of the full-chain-file bytes while verifying 3x to 30x faster than a full receipt-chain verification of comparable material, and the anchored-head statement is hundreds of bytes for any of the measured chain sizes. The Merkle question stays open per ADR 0009: proof size at enterprise scale (10^5 to 10^7 entries) is not measured here; this benchmark is the seed, not the verdict.
+The opt-in hosted-log benchmark (`RAUCLE_BENCH_ENTERPRISE=1 python -m pytest -qs tests/test_receipt_anchor_bench.py`) extends the measurements to 100,000 entries. This was a single local run. Sizes are for uncompressed JSON; verification times start with parsed, in-memory proofs and exclude transport, parsing, and storage.
+
+| Log entries | Proof | JSON bytes | Verify ms |
+|---:|---|---:|---:|
+| 10,000 | Inclusion from entry 1 | 3,619,598 | 283 |
+| 10,000 | Consistency from size 5,000 | 1,811,184 | 156 |
+| 100,000 | Inclusion from entry 1 | 36,289,603 | 3,341 |
+| 100,000 | Consistency from size 50,000 | 18,151,191 | 1,872 |
+
+Cost grows with the number of entries carried in the proof. Budget for the maximum
+expected gap between checkpoints or the oldest receipt a consumer must verify.
+The Merkle decision remains open pending deployment budgets and measurements above
+100,000 entries.
 
 ## 5. Independent verifier fixtures (all supported proof paths)
 
