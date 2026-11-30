@@ -324,12 +324,84 @@ class TestRaucleGateway:
         result = gateway_with_policies.reload_policies()
         assert result["status"] == "ok"
 
+    @pytest.mark.parametrize("refresh", [False, True])
+    def test_route_uses_only_its_own_capability(self, gateway_config, tmp_path, refresh):
+        policy = tmp_path / "policies.yaml"
+        policy.write_text(
+            """
+version: 1
+issuer: test.bank
+policies:
+  - tool: lookup_balance
+    agent_id: agent:svc
+    source: internal
+    constraints:
+      allow:
+        account: ["ACC-001", "ACC-002"]
+  - tool: lookup_balance
+    agent_id: agent:svc
+    source: partner
+    constraints:
+      allow:
+        account: ["ACC-001"]
+"""
+        )
+        gateway = RaucleGateway(gateway_config)
+        if refresh:
+            rule = gateway._find_rule("lookup_balance", "partner", "")
+            gateway._tokens["lookup_balance"][id(rule)].expires_at = 0
+
+        calls = (
+            ("partner", "ACC-002", "deny"),
+            ("partner", "ACC-001", "allow"),
+            ("internal", "ACC-002", "allow"),
+        )
+        for source, account, expected in calls:
+            result = gateway.check_tool_call(
+                "lookup_balance", {"account": account}, agent_id="agent:svc", source=source
+            )
+            assert result["decision"] == expected
+            assert result["receipt_id"]
+
+    def test_receipt_keeps_evaluated_rule_digest_across_reload(
+        self, gateway_with_policies, monkeypatch
+    ):
+        from pathlib import Path
+
+        gateway = gateway_with_policies
+        tool = "lookup_balance"
+        original_hash = gateway._policy_ruleset_hash(tool)
+        original_check = gateway._gate.check
+        original_emit = gateway._emit_gate_receipt
+        receipt_contexts = []
+
+        def check_then_reload(*args, **kwargs):
+            decision = original_check(*args, **kwargs)
+            policy = Path(gateway.config.policy_file)
+            policy.write_text(policy.read_text().replace('"ACC-002"', '"ACC-003"'))
+            assert gateway.reload_policies()["status"] == "ok"
+            return decision
+
+        def capture_receipt(context):
+            receipt_contexts.append(context)
+            return original_emit(context)
+
+        monkeypatch.setattr(gateway._gate, "check", check_then_reload)
+        monkeypatch.setattr(gateway, "_emit_gate_receipt", capture_receipt)
+        result = gateway.check_tool_call(tool, {"account": "ACC-002"}, agent_id="agent:svc")
+
+        assert result["decision"] == "allow"
+        assert result["receipt_id"]
+        assert gateway._policy_ruleset_hash(tool) != original_hash
+        assert receipt_contexts[-1].ruleset_override == original_hash
+
     def test_expired_token_signer_failure_denies_without_stale_token(
         self, gateway_with_policies, monkeypatch
     ):
         """A signer outage during refresh must never reuse an expired token."""
         gateway = gateway_with_policies
-        token = gateway._tokens["lookup_balance"]
+        rule = gateway._find_rule("lookup_balance", "", "")
+        token = gateway._tokens["lookup_balance"][id(rule)]
         token.expires_at = 0
 
         def fail_signing(**_kwargs):
@@ -342,7 +414,7 @@ class TestRaucleGateway:
 
         assert result["decision"] == "deny"
         assert result["reason"] == "token expired and re-mint failed"
-        assert gateway._tokens["lookup_balance"] is token
+        assert gateway._tokens["lookup_balance"][id(rule)] is token
         assert token.expires_at == 0
 
     def test_seal_refusal_during_reload_preserves_active_policy(
