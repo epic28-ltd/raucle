@@ -419,6 +419,7 @@ class TestSealedSegmentVerifyAfterRecovery:
         restore_dir = tmp_path / "restore"
         shutil.copytree(archive_dir, restore_dir)
         receipt_hashes = set()
+        receipt_count = 0
         for segment in sealed:
             restored = restore_dir / segment.name
             meta = json.loads(restored.with_suffix(".jsonl.meta").read_text(encoding="utf-8"))
@@ -433,10 +434,11 @@ class TestSealedSegmentVerifyAfterRecovery:
             ]
             assert meta["receipt_count"] == len(records) == report.receipt_count
             assert meta["last_receipt_hash"] == records[-1]["receipt_hash"]
+            receipt_count += len(records)
             receipt_hashes.update(record["receipt_hash"] for record in records)
 
         store = SegmentedReceiptStore(base_dir=restore_dir)
-        assert store.total_receipt_count() == len(receipt_hashes)
+        assert store.total_receipt_count() == receipt_count
         for receipt_hash in receipt_hashes:
             assert store.find_by_hash(receipt_hash) is not None
 
