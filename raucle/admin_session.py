@@ -37,8 +37,10 @@ from __future__ import annotations
 import hashlib
 import logging
 import secrets
+import threading
 import time
 from collections.abc import Callable
+from time import monotonic
 from typing import Any
 
 from raucle.gateway import GatewayUser, UserManager
@@ -48,6 +50,9 @@ logger = logging.getLogger(__name__)
 SESSION_TOKEN_PREFIX = "rst_"
 DEFAULT_SESSION_TTL_SECONDS = 3600
 DEFAULT_MAX_SESSIONS = 64
+_MFA_WINDOW_SECONDS = 60
+_MFA_ATTEMPT_LIMIT = 5
+_MFA_MAX_TRACKED_USERS = 1024
 
 
 class SessionAuthError(Exception):
@@ -90,6 +95,8 @@ class AdminSessionManager:
         self._max_sessions = int(max_sessions)
         self._receipt_emitter = receipt_emitter
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._mfa_attempts: dict[str, list[float]] = {}
+        self._mfa_attempt_lock = threading.Lock()
 
     # -- opening ----------------------------------------------------------
 
@@ -111,9 +118,30 @@ class AdminSessionManager:
                     "MFA required: provide X-TOTP header with 6-digit code",
                     status=401,
                 )
+            self._record_mfa_attempt(user.user_id)
             if not self._users.verify_totp(user, x_totp):
                 raise SessionAuthError("Invalid TOTP code", status=403)
         return self._open(user, auth_method="key")
+
+    def _record_mfa_attempt(self, user_id: str) -> None:
+        """Reserve a TOTP attempt before verification, shared across caller addresses."""
+        with self._mfa_attempt_lock:
+            now = monotonic()
+            cutoff = now - _MFA_WINDOW_SECONDS
+            self._mfa_attempts = {
+                key: attempts
+                for key, attempts in self._mfa_attempts.items()
+                if attempts[-1] > cutoff
+            }
+            if (
+                user_id not in self._mfa_attempts
+                and len(self._mfa_attempts) >= _MFA_MAX_TRACKED_USERS
+            ):
+                raise SessionAuthError("MFA verification temporarily unavailable", status=429)
+            attempts = [stamp for stamp in self._mfa_attempts.get(user_id, []) if stamp > cutoff]
+            if len(attempts) >= _MFA_ATTEMPT_LIMIT:
+                raise SessionAuthError("Too many MFA attempts; retry later", status=429)
+            self._mfa_attempts[user_id] = [*attempts, now]
 
     def open_with_user(
         self,
