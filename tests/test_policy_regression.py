@@ -591,5 +591,15 @@ def test_cli_removes_temporary_report_when_replace_fails(tmp_path, monkeypatch, 
     assert result == 2
     assert "output_unavailable" in capsys.readouterr().err
     assert len(temporary_paths) == 1
-    assert not temporary_paths[0].exists()
+    assert not temporary_paths[0].parent.exists()
     assert output.read_text(encoding="utf-8") == "previous report"
+
+
+def test_report_uses_standard_file_permissions(tmp_path):
+    import stat
+
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text("{}", encoding="utf-8")
+    report = tmp_path / "report.json"
+    policy_regression._write_report(report, {"status": "passed"})
+    assert stat.S_IMODE(report.stat().st_mode) == stat.S_IMODE(baseline.stat().st_mode)

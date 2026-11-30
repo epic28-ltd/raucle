@@ -399,17 +399,13 @@ def _write_target(path: str | Path) -> Path:
 def _write_report(path: str | Path, report: dict[str, Any]) -> None:
     destination = _write_target(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=destination.parent, delete=False
-        ) as stream:
-            temporary = Path(stream.name)
-            stream.write(json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n")
+    with tempfile.TemporaryDirectory(prefix=".raucle-report-", dir=destination.parent) as scratch:
+        temporary = Path(scratch) / "report.json"
+        temporary.write_text(
+            json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
         temporary.replace(destination)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:
