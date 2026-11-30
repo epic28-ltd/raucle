@@ -765,3 +765,45 @@ def test_append_fsync_failure_rolls_back_file_and_memory(tmp_path, monkeypatch):
     assert path.read_bytes() == before_bytes
     assert reg._entries == before_entries
     assert reg.head() == before_head
+
+
+@pytest.mark.parametrize("state", ["active", "retired", "revoked"])
+def test_key_cannot_be_reassigned_to_another_issuer(tmp_path, state):
+    reg = TrustRegistry(tmp_path / "registry.jsonl")
+    issuer = _issuer("org-a")
+    kid = reg.publish(issuer.public_key_pem, issuer="org-a")
+    if state == "retired":
+        reg.retire(kid)
+    elif state == "revoked":
+        reg.revoke(kid)
+    head = reg.head()
+    with pytest.raises(ValueError, match="cannot be reassigned"):
+        reg.publish(issuer.public_key_pem, issuer="org-b")
+    assert reg.head() == head
+    assert reg.resolve(kid).issuer == "org-a"
+
+
+def test_classical_registration_cannot_claim_pq_namespace(tmp_path):
+    reg = TrustRegistry(tmp_path / "registry.jsonl")
+    with pytest.raises(ValueError, match="reserved"):
+        reg.publish(_issuer("a").public_key_pem, issuer="a", metadata={"algorithm": "ml-dsa-65"})
+
+
+@pytest.mark.parametrize("mutation", ["issuer", "metadata"])
+def test_registry_load_rejects_identity_namespace_violation(tmp_path, mutation):
+    path = tmp_path / "registry.jsonl"
+    reg = TrustRegistry(path)
+    issuer = _issuer("org-a")
+    kid = reg.publish(issuer.public_key_pem, issuer="org-a")
+    reg._write_entry(
+        {
+            "type": "register",
+            "key_id": kid,
+            "public_key_pem": issuer.public_key_pem,
+            "issuer": "org-b" if mutation == "issuer" else "org-a",
+            "created_at": 0,
+            "metadata": {"algorithm": "ml-dsa-65"} if mutation == "metadata" else {},
+        }
+    )
+    with pytest.raises(RegistryIntegrityError, match="reassignment|reserved"):
+        TrustRegistry.load(path)

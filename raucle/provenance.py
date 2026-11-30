@@ -238,7 +238,9 @@ def _b64url_decode(data: str) -> bytes:
 
 def _require_canonical_b64url(segment: str) -> None:
     """Reject alternate encodings of the same compact JWS bytes."""
-    if not segment or _b64url_encode(_b64url_decode(segment)) != segment:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", segment) or len(segment) % 4 == 1:
+        raise ValueError("noncanonical base64url JWS segment")
+    if _b64url_encode(_b64url_decode(segment)) != segment:
         raise ValueError("noncanonical base64url JWS segment")
 
 
