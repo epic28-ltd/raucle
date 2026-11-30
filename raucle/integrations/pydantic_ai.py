@@ -83,10 +83,10 @@ from raucle.audit import (
 from raucle.capability import Capability, CapabilityGate
 from raucle.integrations._guard_core import (
     CapabilityDenied,
+    bind_call,
     declares_ctx_param,
     emit_receipt,
     evaluate_gate,
-    gate_args,
 )
 
 logger = logging.getLogger(__name__)
@@ -137,12 +137,14 @@ def _make_gated_function(
 ) -> Any:
     """Build the gate-checked wrapper, preserving sync/async identity."""
     tool_name = getattr(original, "__name__", None) or "<unknown>"
-    needs_ctx = declares_ctx_param(original, "RunContext")
+    signature = inspect.signature(original)
+    context_param = (
+        next(iter(signature.parameters)) if declares_ctx_param(original, "RunContext") else None
+    )
 
     def _decide(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
-        ctx = args[0] if needs_ctx and args and hasattr(args[0], "agent") else None
+        call_args, ctx = bind_call(signature, args, kwargs, context_param)
         acting = agent_id or _identity_from_context(ctx)
-        call_args = gate_args(args, kwargs, needs_ctx)
         token = get_in_force_token()
         decision = evaluate_gate(gate, token, tool_name, call_args, acting)
         # Emission precedes enforcement: there is no path that drops a

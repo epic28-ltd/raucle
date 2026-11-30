@@ -137,6 +137,22 @@ def test_attributed_call_allows_and_receipt_carries_identity(env):
     assert receipts[0]["framework"] == "pydantic-ai"
 
 
+def test_guard_binds_positional_arguments_and_keyword_context(env):
+    gate, sink, *_ = env
+    ctx = _run_context("agent:billing")
+    guarded = guard_tool(transfer_funds, gate=gate, sink=sink)
+
+    with pytest.raises(CapabilityDenied):
+        guarded(ctx, "acct:ok", 500)
+    assert _Body.calls == []
+    assert guarded(ctx, "acct:ok", 50) == "TRANSFERRED 50 -> acct:ok"
+    assert guarded(ctx=ctx, to="acct:ok", amount=25) == "TRANSFERRED 25 -> acct:ok"
+
+    receipts = _receipts(_log_of(env))
+    assert [receipt["decision"] for receipt in receipts] == ["DENY", "ALLOW", "ALLOW"]
+    assert {receipt["agent_id"] for receipt in receipts} == {"agent:billing"}
+
+
 def _log_of(env):
     return env[3]
 

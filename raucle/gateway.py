@@ -1466,7 +1466,7 @@ class RaucleGateway:
         self.stats = GatewayStats()
         self.siem = SIEMForwarder(config)
         self.users = UserManager()
-        self._tokens: dict[str, Any] = {}  # tool_name -> Capability
+        self._tokens: dict[str, dict[int, Any]] = {}  # tool -> rule identity -> Capability
         self._policy_rules: dict[str, list[Any]] = {}  # tool_name -> [PolicyRule]
         self._all_rules: list[Any] = []
         self._learned: dict[str, dict[str, Any]] = {}  # learn-mode observations
@@ -2865,12 +2865,15 @@ class RaucleGateway:
         gate's own rule selection does; a tool no rule covers binds the
         stable no-policy digest.
         """
+        return self._policy_rule_hash(self._find_rule(tool, source, destination))
+
+    @staticmethod
+    def _policy_rule_hash(rule: Any) -> str:
         import dataclasses
         import hashlib as _hl
 
         from raucle.provenance import _canonical_json, _sha256_hex
 
-        rule = self._find_rule(tool, source, destination)
         if rule is None:
             return _hl.sha256(b"no-policy").hexdigest()
         # asdict, not the raw dataclass: a dataflow constraint (e.g.
@@ -2985,22 +2988,22 @@ class RaucleGateway:
         return rules
 
     def _index_rules(self, rules: list[Any]) -> None:
-        """Index rules by tool and mint one capability token per tool."""
-        self._policy_rules: dict[str, list[Any]] = {}
-        self._tokens: dict[str, Any] = {}
-        self._all_rules = rules
-
+        """Index rules by tool and mint authority for each authorizing rule."""
+        policy_rules: dict[str, list[Any]] = {}
+        tokens: dict[str, dict[int, Any]] = {}
         for rule in rules:
-            self._policy_rules.setdefault(rule.tool, []).append(rule)
-
-        for rule in rules:
-            if rule.tool in self._tokens:
+            policy_rules.setdefault(rule.tool, []).append(rule)
+            if rule.participant == "tool_response_taint":
                 continue
             try:
-                kwargs = rule.to_mint_kwargs()
-                self._tokens[rule.tool] = self._issuer.mint(**kwargs)
+                token = self._mint_for_rule(rule)
+                tokens.setdefault(rule.tool, {})[id(rule)] = token
             except Exception:
                 logger.exception("Failed to mint token for %s", rule.tool)
+
+        self._tokens = tokens
+        self._policy_rules = policy_rules
+        self._all_rules = rules
 
     def _mint_for_rule(self, rule: Any) -> Any:
         """Mint a fresh capability token for *rule*.
@@ -3639,7 +3642,9 @@ class RaucleGateway:
         result["_authorization_hint"] = _authorization_hint
         return result
 
-    def _ensure_fresh_token(self, tool: str, token: Any, matched_rule: Any, now_ts: float) -> Any:
+    def _ensure_fresh_token(
+        self, rule_tokens: dict[int, Any], token: Any, matched_rule: Any, now_ts: float
+    ) -> Any:
         """Invariant: the rule's capability token is live - a TTL lapse
         re-mints under the SAME rule (same issuer key, same constraints)
         so short policy TTLs do not brick a long-running gateway, and a
@@ -3647,7 +3652,7 @@ class RaucleGateway:
         serving a stale token."""
         if token.expires_at <= now_ts:
             token = self._mint_for_rule(matched_rule)
-            self._tokens[tool] = token
+            rule_tokens[id(matched_rule)] = token
         return token
 
     def _bind_rule_metadata(self, result: dict[str, Any], matched_rule: Any, tool: str) -> None:
@@ -3736,7 +3741,6 @@ class RaucleGateway:
         if lookup_denied is not None:
             return lookup_denied
 
-        token = self._tokens[tool]
         actual_agent_id = agent_id or matched_rule.agent_id
         # Data-flow enforcement (EPIC O1): a policy rule with the
         # deny_from_chain_taint kind is evaluated against the REPLAYED
@@ -3755,14 +3759,19 @@ class RaucleGateway:
         # Token TTL elapsed; re-mint under the matched rule (same issuer
         # key, same constraints) so short policy TTLs do not brick a
         # long-running gateway. Fail-closed if re-minting fails.
+        self._bind_rule_metadata(result, matched_rule, tool)
+        result["_ruleset_hash"] = self._policy_rule_hash(matched_rule)
+        rule_tokens = self._tokens.get(tool, {})
+        token = rule_tokens.get(id(matched_rule))
+        if token is None:
+            return self._deny_result(result, "no capability for matched policy rule", start)
         try:
-            token = self._ensure_fresh_token(tool, token, matched_rule, time.time())
+            token = self._ensure_fresh_token(rule_tokens, token, matched_rule, time.time())
         except Exception:
             # The untrusted tool name stays out of the log call (S5145);
             # the receipted deny in result carries the tool identity.
             logger.exception("Re-mint failed before the call was decided")
             return self._deny_result(result, "token expired and re-mint failed", start)
-        self._bind_rule_metadata(result, matched_rule, tool)
         return self._decide_and_finish(
             result,
             start,
@@ -3919,7 +3928,7 @@ class RaucleGateway:
         denial is a receipted deny when no policy governs this tool
         (learn-mode observed, as before), otherwise ``None`` and the
         matched rule. A miss learns like the inlined flow did."""
-        if tool not in self._policy_rules or tool not in self._tokens:
+        if tool not in self._policy_rules:
             self._learn_observe(tool, args, agent_id, source, destination)
             return (
                 self._deny_result(result, f"no policy configured for tool '{tool}'", start),
@@ -4110,12 +4119,7 @@ class RaucleGateway:
                     destination=result.get("destination", ""),
                     trace_id=trace_id,
                     live_decision=result["decision"],
-                    active_policy_hash=(
-                        _HASH_PREFIX
-                        + self._policy_ruleset_hash(
-                            tool, result.get("source", ""), result.get("destination", "")
-                        )
-                    ),
+                    active_policy_hash=(_HASH_PREFIX + result["_ruleset_hash"]),
                 )
             except Exception:
                 logger.exception("shadow submission failed (enforcement untouched)")

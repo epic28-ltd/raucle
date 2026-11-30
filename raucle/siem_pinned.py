@@ -28,14 +28,14 @@ Residuals, stated honestly:
 - IPv6: addresses dial as parsed literals; the connect gate judges the
   address class itself, so scoped link-local forms are refused rather
   than dialed.
-- The connect gate is not a proxy-escape hatch: the forwarder never
-  configures proxies, so the dial address and the validated address are
-  the same choice.
+- The forwarder connects directly. Ambient HTTP(S) proxies would move
+  DNS resolution and the final dial outside the connect gate.
 """
 
 from __future__ import annotations
 
 import ipaddress
+import os
 import socket
 from collections.abc import Callable
 from typing import Any
@@ -220,6 +220,12 @@ class PinnedHTTPAdapter(HTTPAdapter):
 def build_pinned_session() -> requests.Session:
     """A session whose HTTP(S) mounts are the pinned, DNS-gated adapter."""
     session = requests.Session()
+    # Requests can inherit environment proxies even when the caller does
+    # not configure them. The proxy transport bypasses the pinned pool.
+    session.trust_env = False
+    ca_bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+    if ca_bundle:
+        session.verify = ca_bundle
     adapter = PinnedHTTPAdapter(connect_gate=make_connect_gate())
     session.mount("http://", adapter)
     session.mount("https://", adapter)
