@@ -29,6 +29,7 @@ def _client(tmp_path, *, data_root: str = "") -> tuple[TestClient, RaucleGateway
         admin_api_key=ADMIN_KEY,
         signer_backend="local",
         data_root=data_root,
+        config_file=str(tmp_path / "gateway.yaml"),
     )
     gateway = RaucleGateway(cfg)
     users = UserManager()
@@ -125,3 +126,29 @@ class TestDataRootEnv:
     def test_defaults_to_empty(self, monkeypatch):
         monkeypatch.delenv("RAUCLE_DATA_ROOT", raising=False)
         assert GatewayConfig.from_env().data_root == ""
+
+
+def test_operator_cannot_change_gateway_trust_posture(tmp_path):
+    client, gateway = _client(tmp_path)
+    previous = gateway.config.gate_auth
+    response = client.put("/api/config", headers=_hdr(OPERATOR_KEY), json={"gate_auth": "token"})
+    assert response.status_code == 403
+    assert gateway.config.gate_auth == previous
+
+
+def test_admin_gate_auth_change_reports_restart(tmp_path):
+    client, _ = _client(tmp_path)
+    response = client.put("/api/config", headers=_hdr(), json={"gate_auth": "token"})
+    assert response.status_code == 200
+    assert response.json()["restart_needed"] is True
+
+
+def test_operator_can_save_ordinary_settings_with_unchanged_signer(tmp_path):
+    client, gateway = _client(tmp_path)
+    response = client.put(
+        "/api/config",
+        headers=_hdr(OPERATOR_KEY),
+        json={"signer_backend": gateway.config.signer_backend, "port": 8091},
+    )
+    assert response.status_code == 200
+    assert gateway.config.port == 8091

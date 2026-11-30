@@ -142,9 +142,10 @@ def test_revocation_drops_ioc(tmp_path: Path):
     assert revoker.content_hash in live
 
 
-def test_cross_issuer_revocation_ignored(tmp_path: Path):
+@pytest.mark.parametrize("other_issuer", ["b.example", "a.example"])
+def test_cross_signer_revocation_ignored(tmp_path: Path, other_issuer: str):
     s1 = _make_signer(issuer="a.example")
-    s2 = _make_signer(issuer="b.example")
+    s2 = _make_signer(issuer=other_issuer)
     target = s1.sign_ioc(kind="substring", pattern="x", severity="low", categories=["y"])
     hostile = s2.sign_ioc(
         kind="substring",

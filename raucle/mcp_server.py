@@ -398,6 +398,8 @@ class MCPServer:
     def _t_detect_injection(self, args: dict[str, Any]) -> dict[str, Any]:
         prompt = str(args.get("prompt", ""))
         mode = args.get("mode")
+        if "mode" in args and mode not in ("strict", "standard", "permissive"):
+            raise ValueError("mode must be strict, standard, or permissive")
         result = self._scanner.scan(prompt, mode=mode)
         return result.to_dict()
 
@@ -422,7 +424,17 @@ class MCPServer:
         return report.to_dict()
 
     def _t_scan_mcp_manifest(self, args: dict[str, Any]) -> dict[str, Any]:
-        manifest = args.get("manifest") or {}
+        manifest = args.get("manifest")
+        if not isinstance(manifest, dict):
+            raise ValueError("manifest must be an object with a tools list or mapping")
+        capabilities = manifest.get("capabilities")
+        tools = manifest.get("tools")
+        if "tools" not in manifest and isinstance(capabilities, dict):
+            tools = capabilities.get("tools")
+        if not isinstance(tools, (dict, list)) or (
+            isinstance(tools, list) and any(not isinstance(tool, dict) for tool in tools)
+        ):
+            raise ValueError("manifest must contain a tools list or mapping")
         findings = scan_manifest(manifest)
         return {
             "finding_count": len(findings),
