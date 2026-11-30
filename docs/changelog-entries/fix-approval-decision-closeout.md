@@ -1,0 +1,1 @@
+- Preserve outstanding approvals on denied gateway calls and retain the policy denial reason in the signed receipt.

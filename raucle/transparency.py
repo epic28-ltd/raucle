@@ -30,10 +30,25 @@ X2 slice 2 adds the offline verifier for the HOSTED transparency log
 proof alone, check the segment linkage, and hold the operator's
 Ed25519 epoch checkpoint to the head. The operator's public key is
 always a pinned parameter here, never material read off the proof.
+
+Quantum-ready anchors (raucle/pq1): both halves of this module accept
+hybrid Ed25519 + ML-DSA-65 statements and checkpoints, additively and
+fail-closed. The SCITT statement may carry the named-field hybrid form
+(``signature`` plus ``pq_key_id`` plus ``pq_signature``, the same
+record shape audit checkpoints use); the log's epoch checkpoint may
+declare ``raucle/pq1`` in its JWS header, pin ``pqk`` and carry the
+constant-length signature concatenation in its single JWS signature
+slot, exactly like pq1 receipts. Verification mirrors the shipped
+verifier naming: ``pq_public_keys`` (pin the ML-DSA-65 keys out of
+band) and ``require_pq`` (strict mode, the no-downgrade answer to
+component stripping). A hybrid anchor whose ML-DSA-65 component is
+stripped, unknown or tampered never passes; a runtime without ML-DSA
+raises ``PQUnavailable`` rather than downgrading to a classical pass.
 """
 
 from __future__ import annotations
 
+import base64
 import email.utils
 import json
 import re
@@ -45,6 +60,7 @@ from pathlib import Path
 from typing import Any
 
 from raucle.audit import _canonical_json, _loads_strict, _sha256_hex
+from raucle.pq import ML_DSA_65_SIG_LEN, PQ1_ALG, PQ1_PROFILE
 from raucle.provenance import _b64url_decode
 
 ENTRY_PROFILE = "urn:raucle:scitt:receipt-chain-head:v1"
@@ -56,8 +72,19 @@ STATUS_PENDING = "PENDING"
 STATUS_FAILED = "TRANSPARENCY-FAILED"
 STATUS_DIGEST_MISMATCH = "DIGEST-MISMATCH"
 STATUS_SELF_SIGNED_ONLY = "SELF-SIGNED-ONLY"
+# Additive hybrid status: a signed statement that declares an ML-DSA-65
+# component (or a require_pq statement) that cannot be fully verified
+# is never ANCHORED. Named separately from DIGEST-MISMATCH so a
+# signature failure can never be confused with an anchoring failure.
+STATUS_BAD_SIGNATURE = "TRANSPARENCY-BAD-SIGNATURE"
 
 _SIGNATURE_FIELDS = ("signature", "signatures", "cose")
+
+# The named-field hybrid statement form (the record shape audit
+# checkpoints and trust-registry entries carry): the classical
+# signature plus the ML-DSA-65 key id and signature over the SAME
+# canonical statement bytes.
+_PQ_SIGNATURE_FIELDS = ("signature", "pq_key_id", "pq_signature")
 
 _REDACTED = "***"
 
@@ -348,12 +375,106 @@ class SCITTAnchorClient:
 # ---------------------------------------------------------------------------
 
 
+def _statement_pq_container(signed_statement: dict[str, Any], statement: dict[str, Any]):
+    """The dict that declares the statement's hybrid PQ component, or None.
+
+    The named-field hybrid fields ride the same level as the classical
+    signature element: the statement wrapper for the fetched shape
+    (``{"statement": {...}, "signature": ...}``), the statement object
+    itself for the flat shape. The content is never re-nested here: a
+    statement that hides its signature fields one level deeper than the
+    verifier reads them is malformed, not clever.
+    """
+    for container in (signed_statement, statement):
+        if isinstance(container, dict) and container.get("pq_key_id"):
+            return container
+    return None
+
+
+def _statement_hybrid_signature_reasons(
+    statement: dict[str, Any],
+    container: dict[str, Any] | None,
+    pq_public_keys: dict[str, bytes | str] | None,
+) -> list[str]:
+    """Fail-closed reasons for the statement's ML-DSA-65 component.
+
+    The named-field form mirrors :meth:`raucle.pq.HybridRecordSigner.sign_record`:
+    the ML-DSA-65 signature covers the SAME canonical statement bytes the
+    classical signature path covers (``_canonical_json`` of the statement
+    object, minus the signature fields themselves). Every failure is a
+    named refusal; nothing here can downgrade to a classical pass.
+
+    A runtime without ML-DSA raises :class:`raucle.pq.PQUnavailable`
+    (propagated, never swallowed) so callers distinguish "not built for
+    PQ" from a bad anchor.
+    """
+    if container is None:
+        return []
+    from raucle.pq import pq_key_id_from_public_key, pq_public_key_from_pem
+
+    pq_key_id = container.get("pq_key_id")
+    if not isinstance(pq_key_id, str) or not pq_key_id:
+        return ["the statement declares a hybrid anchor with an unusable pq_key_id"]
+    pq_sig_b64 = container.get("pq_signature")
+    if not isinstance(pq_sig_b64, str) or not pq_sig_b64:
+        return [
+            f"the statement pins the ML-DSA-65 key {pq_key_id!r} but carries no "
+            "pq_signature: the ML-DSA component cannot be stripped from a hybrid anchor"
+        ]
+    try:
+        pq_sig = base64.b64decode(pq_sig_b64, validate=True)
+    except ValueError:
+        return ["the statement pq_signature is not valid base64"]
+    if len(pq_sig) != ML_DSA_65_SIG_LEN:
+        return [
+            f"the statement pq_signature must be {ML_DSA_65_SIG_LEN} bytes "
+            f"(ML-DSA-65), got {len(pq_sig)}"
+        ]
+    supplied = pq_public_keys or {}
+    if not supplied:
+        return [
+            f"the hybrid statement pins PQ key id {pq_key_id!r} but no PQ keys were "
+            "supplied: a verifier that cannot check the ML-DSA-65 half of a hybrid "
+            "anchor must refuse it"
+        ]
+    pem = supplied.get(pq_key_id)
+    if pem is None:
+        return [
+            f"the statement's PQ key id {pq_key_id!r} is not among the supplied "
+            "PQ keys (fail-closed)"
+        ]
+    # A pinned PEM that does not load as ML-DSA-65 raises (PQUnavailable
+    # from the pq module: the same type the no-backend case uses). Propagated,
+    # never swallowed: the pinned keys are trust anchors, a broken pin is a
+    # configuration error, and a runtime without ML-DSA can never produce a
+    # classical pass here.
+    pq_key = pq_public_key_from_pem(pem.decode("ascii") if isinstance(pem, bytes) else pem)
+    if pq_key_id_from_public_key(pq_key) != pq_key_id:
+        return [
+            f"the statement's PQ key id {pq_key_id!r} does not match the supplied "
+            "PQ key (the id derived from the key material does not match)"
+        ]
+    signing_input = _canonical_json(
+        {k: v for k, v in statement.items() if k not in _PQ_SIGNATURE_FIELDS}
+    )
+    try:
+        pq_key.verify(pq_sig, signing_input)
+    except Exception as exc:
+        return [
+            "the statement's ML-DSA-65 component does not verify over the canonical "
+            f"statement bytes against the supplied PQ key: {exc}"
+        ]
+    return []
+
+
 def verify_transparency_anchor(
     chain_path: str | Path,
     signed_statement: dict[str, Any] | None = None,
     *,
     chain_id: str | None = None,
     require_transparency: bool = False,
+    pq_public_keys: dict[str, bytes | str] | None = None,
+    require_pq: bool = False,
 ) -> TransparencyCheck:
     """Verify a chain against a cached/fetched Transparency Service statement.
 
@@ -371,6 +492,21 @@ def verify_transparency_anchor(
       the transparency root can later expand on (full COSE verification
       against a transparency root is verifier wiring for a follow-up; an
       absent signature path can never count as anchored).
+
+    Quantum-ready anchors (additive, opt-in, fail-closed): the statement
+    may carry the named-field hybrid form, i.e. ``signature`` plus
+    ``pq_key_id`` plus ``pq_signature`` (both signatures over the
+    canonical statement bytes). When it does, ``pq_public_keys`` (the
+    pinned ML-DSA-65 keys, ``pq_key_id -> PEM``, mirroring
+    :class:`raucle.provenance.ProvenanceVerifier`) must contain the
+    pinned id and the ML-DSA-65 component must verify, or the named
+    ``TRANSPARENCY-BAD-SIGNATURE`` status refuses the anchor. Missing or
+    stripped components, unknown PQ key ids, tampered signatures and the
+    no-keys-supplied case all refuse. ``require_pq=True`` additionally
+    refuses a classical-only statement: a strict deployment accepts only
+    statements whose ML-DSA-65 component is present and verifies. A
+    runtime without ML-DSA raises :class:`raucle.pq.PQUnavailable` when a
+    hybrid component must be verified, never a classical pass.
 
     Anchoring proves non-equivocation of the head — nothing more.
     """
@@ -422,16 +558,36 @@ def verify_transparency_anchor(
             f"anchored head index {anchored.get('index')!r} != recomputed "
             f"chain head index {head.index}"
         )
+    signature_paths: list[str] = []
     if not signature_present:
-        reasons.append("signed statement carries no signature path")
+        signature_paths.append("signed statement carries no signature path")
 
+    # Hybrid (raucle/pq1) statement verification: fail-closed, opt-in.
+    container = _statement_pq_container(signed_statement, statement)
+    hybrid_reasons = _statement_hybrid_signature_reasons(statement, container, pq_public_keys)
+    if require_pq and container is None:
+        hybrid_reasons.insert(
+            0,
+            "require_pq: the signed statement carries no ML-DSA-65 component "
+            "(a classical statement presented to a quantum-strict verifier, or a "
+            "hybrid anchor with its PQ fields stripped)",
+        )
     if reasons:
+        reasons = reasons + signature_paths + hybrid_reasons
         return TransparencyCheck(STATUS_DIGEST_MISMATCH, head, reasons)
+    if hybrid_reasons:
+        return TransparencyCheck(STATUS_BAD_SIGNATURE, head, signature_paths + hybrid_reasons)
     reasons.append(
         "anchored digest matches the recomputed chain head and a signature "
         "path is present — head non-equivocation is attested by the "
         "transparency service"
     )
+    if container is not None:
+        reasons.append(
+            "the statement's ML-DSA-65 component verifies against the pinned "
+            "PQ keys: a hybrid anchor under the raucle/pq1 profile, valid "
+            "only while BOTH constructions stand"
+        )
     return TransparencyCheck(STATUS_ANCHORED, head, reasons)
 
 
@@ -488,8 +644,12 @@ _LOG_ENTRY_FIELDS = frozenset(
 _LOG_ENTRY_REQUIRED = _LOG_ENTRY_FIELDS - {"payload_digest"}
 
 #: The checkpoint header and payload profiles are closed too: an
-#: unknown field is refused, never ignored.
-_LOG_CHECKPOINT_HEADER_FIELDS = frozenset({"alg", "crit", "kid", "typ", LOG_CRIT_EXTENSION})
+#: unknown field is refused, never ignored. ``pqk`` (the pinned
+#: ML-DSA-65 key id) and the ``raucle/pq1`` profile entry are allowed
+#: only together on hybrid checkpoints (raucle/pq1).
+_LOG_CHECKPOINT_HEADER_FIELDS = frozenset(
+    {"alg", "crit", "kid", "typ", LOG_CRIT_EXTENSION, PQ1_PROFILE, "pqk"}
+)
 _LOG_CHECKPOINT_PAYLOAD_FIELDS = frozenset(
     {"epoch", "head_hash", "iat", "iss", "nonce", "org", "size"}
 )
@@ -631,7 +791,9 @@ def _log_consistency_shape_refusal(proof: Any) -> str | None:
 def _log_checkpoint_header_refusal(header: Any) -> str | None:
     """A named BAD_SIGNATURE refusal when the JWS header does not follow
     the transparency-epoch/v1 profile, else ``None``. The profile is
-    closed: unknown header fields are refused, never ignored."""
+    closed: unknown header fields are refused, never ignored. The
+    hybrid extension (raucle/pq1) adds ``pqk`` and the profile entry,
+    which may only travel together."""
     if not isinstance(header, dict):
         return "the checkpoint header is not a JSON object"
     unknown = set(header) - _LOG_CHECKPOINT_HEADER_FIELDS
@@ -641,8 +803,26 @@ def _log_checkpoint_header_refusal(header: Any) -> str | None:
         return f"the checkpoint alg is {header.get('alg')!r}, not EdDSA"
     if header.get("typ") != LOG_CHECKPOINT_TYP:
         return f"the checkpoint typ is {header.get('typ')!r}, not {LOG_CHECKPOINT_TYP}"
-    if header.get("crit") != [LOG_CRIT_EXTENSION]:
-        return f"the checkpoint crit is {header.get('crit')!r}, not the documented set"
+    declares_pq1 = PQ1_PROFILE in header
+    pqk = header.get("pqk")
+    if declares_pq1:
+        # Exact profile value: the pq1 profile is raucle/pq1 -> ml-dsa-65,
+        # mirroring the receipt header. A declared-but-different profile is
+        # refused, never guessed.
+        if header[PQ1_PROFILE] != PQ1_ALG:
+            return (
+                f"the checkpoint declares PQ profile {header[PQ1_PROFILE]!r}, "
+                f"not {PQ1_PROFILE!r} ({PQ1_ALG!r})"
+            )
+        if not isinstance(pqk, str) or not pqk:
+            return "the checkpoint declares the pq1 profile without pinning pqk"
+        if header.get("crit") != [LOG_CRIT_EXTENSION, PQ1_PROFILE]:
+            return f"the checkpoint crit is {header.get('crit')!r}, not the documented hybrid set"
+    else:
+        if pqk is not None:
+            return "the checkpoint pins pqk without declaring the pq1 profile"
+        if header.get("crit") != [LOG_CRIT_EXTENSION]:
+            return f"the checkpoint crit is {header.get('crit')!r}, not the documented set"
     if header.get(LOG_CRIT_EXTENSION) != LOG_CRIT_VALUE:
         return f"the checkpoint {LOG_CRIT_EXTENSION} extension is not the transparency value"
     if not isinstance(header.get("kid"), str) or not header["kid"]:
@@ -711,15 +891,83 @@ def _log_checkpoint_payload_refusal(payload: Any) -> str | None:
     return None
 
 
+def _log_hybrid_checkpoint_pq_reasons(
+    header: dict[str, Any],
+    pq_sig: bytes,
+    signing_input: bytes,
+    pq_public_keys: dict[str, bytes | str] | None,
+) -> list[str]:
+    """Fail-closed reasons when the hybrid checkpoint's ML-DSA-65
+    component cannot be verified, else ``[]``.
+
+    *pq_sig* is the ML-DSA-65 component already split out of the slot by
+    the pq1 framing constants. The slot is ONE base64url segment over
+    the constant-length concatenation ``ed25519 (64) || ml_dsa_65
+    (3309)``, the same framing pq1 receipts use, so both halves are
+    over the checkpoint's own signing input and the slot stays a
+    conformant three-segment Compact JWS. Every refusal is named;
+    unknown pqk, missing PQ keys and an unverifiable ML-DSA-65 half all
+    refuse. A runtime without ML-DSA raises
+    :class:`raucle.pq.PQUnavailable` (propagated, never a classical pass)."""
+    from raucle.pq import pq_key_id_from_public_key, pq_public_key_from_pem
+
+    pq_key_id = header["pqk"]
+    supplied = pq_public_keys or {}
+    if not supplied:
+        return [
+            f"the hybrid checkpoint pins PQ key id {pq_key_id!r} but no PQ keys "
+            "were supplied: a verifier that cannot check the ML-DSA-65 half of "
+            "a hybrid checkpoint must refuse it"
+        ]
+    pem = supplied.get(pq_key_id)
+    if pem is None:
+        return [
+            f"the checkpoint's PQ key id {pq_key_id!r} is not among the supplied "
+            "PQ keys (fail-closed)"
+        ]
+    # A pinned PEM that does not load as ML-DSA-65 raises (PQUnavailable,
+    # the same type the no-backend case uses). Propagated, never swallowed:
+    # the pinned keys are trust anchors and a runtime without ML-DSA can
+    # never produce a classical pass on a hybrid checkpoint.
+    pq_key = pq_public_key_from_pem(pem.decode("ascii") if isinstance(pem, bytes) else pem)
+    if pq_key_id_from_public_key(pq_key) != pq_key_id:
+        return [
+            f"the checkpoint's PQ key id {pq_key_id!r} does not match the supplied "
+            "PQ key (the id derived from the key material does not match)"
+        ]
+    try:
+        pq_key.verify(pq_sig, signing_input)
+    except Exception as exc:
+        return [
+            "the checkpoint's ML-DSA-65 component does not verify against the "
+            f"supplied PQ key: {exc}"
+        ]
+    return []
+
+
 def _verify_log_checkpoint(
-    checkpoint_jws: str, *, operator_public_key_pem: str
+    checkpoint_jws: str,
+    *,
+    operator_public_key_pem: str,
+    pq_public_keys: dict[str, bytes | str] | None = None,
+    require_pq: bool = False,
 ) -> tuple[dict[str, Any] | None, list[str]]:
-    """Verify one epoch checkpoint against the pinned operator key.
+    """Verify one epoch checkpoint against the pinned operator keys.
 
     Returns ``(payload, [])`` on success, ``(None, reasons)``
     otherwise. Every failure here is a BAD_SIGNATURE matter: the
     checkpoint is the signed claim, and a claim that cannot be
     verified is worthless as evidence, never merely mis-shaped.
+
+    Quantum-ready checkpoints (additive, opt-in, fail-closed): when the
+    header declares the raucle/pq1 profile, the signature slot carries
+    the constant-length Ed25519 + ML-DSA-65 concatenation and BOTH
+    components must verify over the same signing input: the Ed25519
+    half against the pinned classical key, the ML-DSA-65 half against
+    the pinned ``pq_public_keys``. ``require_pq=True`` additionally
+    refuses a classical-only (profile-less) checkpoint. A runtime
+    without ML-DSA raises :class:`raucle.pq.PQUnavailable` when a hybrid
+    component must be verified, never a classical pass.
     """
     if len(checkpoint_jws) > _LOG_MAX_CHECKPOINT_BYTES:
         return None, [f"the checkpoint exceeds the {_LOG_MAX_CHECKPOINT_BYTES}-byte bound"]
@@ -730,20 +978,55 @@ def _verify_log_checkpoint(
     try:
         header = _loads_strict(_b64url_decode(header_b64).decode("utf-8"))
         payload = _loads_strict(_b64url_decode(payload_b64).decode("utf-8"))
-        signature = _b64url_decode(signature_b64)
+        raw_signature = _b64url_decode(signature_b64)
     except ValueError as exc:
         return None, [f"the checkpoint does not parse: {exc}"]
     refusal = _log_checkpoint_header_refusal(header)
     if refusal:
         return None, [refusal]
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    if PQ1_PROFILE in header:
+        # The slot's Ed25519 component is the classical signature; the
+        # ML-DSA-65 component is checked after it (fail-closed below). The
+        # pq1 framing constants split the slot; a wrong-length or
+        # undecodable slot refuses here.
+        from raucle.pq import HybridVerificationError, parse_hybrid_signature
+
+        try:
+            ed_sig, pq_sig = parse_hybrid_signature(signature_b64)
+        except HybridVerificationError as exc:
+            return (
+                None,
+                [
+                    "the hybrid checkpoint's signature slot does not frame the "
+                    f"raucle/pq1 components: {exc}"
+                ],
+            )
+    else:
+        if require_pq:
+            return (
+                None,
+                [
+                    "require_pq: the epoch checkpoint carries no ML-DSA-65 component "
+                    "(a classical checkpoint presented to a quantum-strict verifier, "
+                    "or a hybrid proof with its PQ component stripped)"
+                ],
+            )
+        ed_sig, pq_sig = raw_signature, None
     key_reasons = _log_checkpoint_key_reasons(
         operator_public_key_pem,
         header_b64=header_b64,
         payload_b64=payload_b64,
-        signature=signature,
+        signature=ed_sig,
     )
     if key_reasons:
         return None, key_reasons
+    if pq_sig is not None:
+        pq_reasons = _log_hybrid_checkpoint_pq_reasons(
+            header, pq_sig, signing_input, pq_public_keys
+        )
+        if pq_reasons:
+            return None, pq_reasons
     refusal = _log_checkpoint_payload_refusal(payload)
     if refusal:
         return None, [refusal]
@@ -853,6 +1136,8 @@ def verify_log_inclusion(
     operator_public_key_pem: str,
     org: str | None = None,
     expect_digest: str | None = None,
+    pq_public_keys: dict[str, bytes | str] | None = None,
+    require_pq: bool = False,
 ) -> LogVerification:
     """Verify an inclusion proof offline, with no trust in the operator.
 
@@ -862,6 +1147,19 @@ def verify_log_inclusion(
     key is always the PINNED parameter: the public key riding the proof
     is convenience material for humans, never verification input, so a
     proof is never verified against its own key.
+
+    Quantum-ready checkpoints (additive, opt-in, fail-closed): a proof
+    whose epoch checkpoint declares the raucle/pq1 profile carries the
+    constant-length Ed25519 + ML-DSA-65 signature concatenation and
+    must verify BOTH halves. Pin the operator's ML-DSA-65 keys as
+    ``pq_public_keys`` (``pq_key_id -> PEM``, mirroring
+    :class:`raucle.provenance.ProvenanceVerifier`); unknown key ids, the
+    no-keys-supplied case and tampered components refuse as
+    BAD_SIGNATURE. ``require_pq=True`` additionally refuses a classical
+    (profile-less) checkpoint: the no-downgrade answer to a proof whose
+    PQ component was stripped. A runtime without ML-DSA raises
+    :class:`raucle.pq.PQUnavailable` when a hybrid component must be
+    verified, never a classical pass.
 
     An honest limit, named rather than hidden: the proof re-verifies
     the segment it carries in full, and the prefix before the target is
@@ -882,7 +1180,10 @@ def verify_log_inclusion(
         proof, entries, org=org, expect_digest=expect_digest
     )
     payload, checkpoint_reasons = _verify_log_checkpoint(
-        proof["checkpoint_jws"], operator_public_key_pem=operator_public_key_pem
+        proof["checkpoint_jws"],
+        operator_public_key_pem=operator_public_key_pem,
+        pq_public_keys=pq_public_keys,
+        require_pq=require_pq,
     )
     if payload is None:
         return LogVerification(
@@ -995,6 +1296,8 @@ def verify_log_consistency(
     operator_public_key_pem: str,
     org: str | None = None,
     retained_checkpoint_jws: str | None = None,
+    pq_public_keys: dict[str, bytes | str] | None = None,
+    require_pq: bool = False,
 ) -> LogVerification:
     """Verify a consistency proof offline: the log grew append-only
     between two signed heads.
@@ -1006,6 +1309,15 @@ def verify_log_consistency(
     head, the last is the to-checkpoint's signed head, and every entry
     between binds and links. As with inclusion, the operator key is
     the pinned parameter, never the proof's rider.
+
+    Quantum-ready checkpoints (additive, opt-in, fail-closed): BOTH
+    checkpoints of a hybrid proof declare the raucle/pq1 profile and
+    must verify BOTH signature components; see
+    :func:`verify_log_inclusion` for the ``pq_public_keys`` /
+    ``require_pq`` semantics, which apply to every checkpoint of this
+    proof. A runtime without ML-DSA raises
+    :class:`raucle.pq.PQUnavailable` when a hybrid component must be
+    verified, never a classical pass.
 
     To verify continuity from an independently retained checkpoint, pass
     its exact compact JWS as ``retained_checkpoint_jws``. A different
@@ -1031,10 +1343,16 @@ def verify_log_consistency(
     first, last = entries[0], entries[-1]
     chain_reasons, head_reasons = _log_consistency_binding_reasons(proof, entries, org=org)
     from_payload, from_reasons = _verify_log_checkpoint(
-        proof["from_checkpoint_jws"], operator_public_key_pem=operator_public_key_pem
+        proof["from_checkpoint_jws"],
+        operator_public_key_pem=operator_public_key_pem,
+        pq_public_keys=pq_public_keys,
+        require_pq=require_pq,
     )
     to_payload, to_reasons = _verify_log_checkpoint(
-        proof["to_checkpoint_jws"], operator_public_key_pem=operator_public_key_pem
+        proof["to_checkpoint_jws"],
+        operator_public_key_pem=operator_public_key_pem,
+        pq_public_keys=pq_public_keys,
+        require_pq=require_pq,
     )
     if from_payload is None or to_payload is None:
         return LogVerification(

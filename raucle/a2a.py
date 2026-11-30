@@ -12,6 +12,17 @@ Raucle provenance receipt, so it is wire-compatible with the other reference
 ports. The ``x_a2a_*`` fields are ``x_``-namespaced extensions (provenance spec
 §14): ignored by non-A2A verifiers, authoritative for this one.
 
+Post-quantum handoffs (opt-in): pass ``hybrid=HybridSigner.from_ed25519(...)`` to
+:func:`emit_handoff` and the receipt is emitted under the ``raucle/pq1`` hybrid
+profile - signed by BOTH the Ed25519 identity key and an ML-DSA-65 key (FIPS
+204), valid only if both verify, fail-closed with no downgrade path. A
+hybrid-capable issuer publishes the ML-DSA-65 public key on the card next to the
+Ed25519 key (:func:`issuer_pq_public_b64` + :func:`card_metadata`);
+:func:`verify_handoff` then checks both components and refuses a ``raucle/pq1``
+receipt whose PQ leg cannot be verified - with ``require_pq=True`` it equally
+refuses a classical-only handoff. A runtime without ML-DSA support raises
+``PQUnavailable`` rather than silently passing.
+
 Flow:
 
     B (callee) publishes an Agent Card declaring the extension + its issuer
@@ -29,6 +40,9 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from .pq import PQ1_ALG as _PQ1_ALG
+from .pq import PQ1_PROFILE as _PQ1_PROFILE
+from .pq import HybridVerificationError
 from .provenance import (
     _EXPECTED_ALG,
     _EXPECTED_TYP,
@@ -75,19 +89,38 @@ def issuer_public_b64(public_key_pem: bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
 
 
+def issuer_pq_public_b64(pq_public_key: Any) -> str:
+    """Export an ML-DSA-65 public key as the raw-bytes base64 the Agent Card
+    publishes for a dual-key (hybrid-capable) issuer (the PQ half a verifier
+    needs to check the ``raucle/pq1`` component of a hybrid handoff)."""
+    from raucle.pq import _mldsa_mod
+
+    m = _mldsa_mod()  # PQUnavailable in a runtime without ML-DSA support
+    if not isinstance(pq_public_key, m.MLDSA65PublicKey):
+        raise TypeError("pq_public_key must be an MLDSA65PublicKey")
+    return base64.b64encode(pq_public_key.public_bytes_raw()).decode("ascii")
+
+
 def card_metadata(
     *,
     iss: str,
     key_id: str,
     public_key_b64: str,
     skill_capabilities: dict[str, str] | None = None,
+    pq_public_key_b64: str | None = None,
 ) -> dict[str, Any]:
     """The Agent Card ``metadata`` entry keyed by the extension URI: the issuer
-    public key verifiers pin, plus optional per-skill capability hashes."""
+    public key verifiers pin, plus optional per-skill capability hashes. For a
+    hybrid (``raucle/pq1``) issuer, ``pq_public_key_b64`` publishes the
+    ML-DSA-65 public key (from :func:`issuer_pq_public_b64`) next to the
+    Ed25519 one - the dual-key discovery material a verifier checks both
+    receipt components against."""
     entry: dict[str, Any] = {
         "receipt_version": "1",
         "issuer": {"iss": iss, "key_id": key_id, "public_key": public_key_b64},
     }
+    if pq_public_key_b64:
+        entry["issuer"]["pq_public_key"] = pq_public_key_b64
     if skill_capabilities:
         entry["skill_capabilities"] = skill_capabilities
     return {RAUCLE_A2A_EXTENSION_URI: entry}
@@ -104,16 +137,34 @@ def emit_handoff(
     parents: list[str],
     issued_at: int,
     capability_proof_hash: str | None = None,
+    hybrid: Any | None = None,
 ) -> tuple[str, str]:
     """Emit a signed ``agent_handoff`` receipt for an A2A skill call. ``identity``
     is the caller's :class:`~raucle.provenance.AgentIdentity`. ``parents``
     must name at least the caller's task/session-root receipt — ``agent_handoff``
     is a non-root operation, so the provenance verifier (and the other reference
-    ports) reject a parentless one. Returns ``(compact_jws, receipt_id)``."""
+    ports) reject a parentless one. Returns ``(compact_jws, receipt_id)``.
+
+    With *hybrid* (a :class:`~raucle.pq.HybridSigner` wrapping the identity's
+    own Ed25519 key, built with ``HybridSigner.from_ed25519``), the receipt is
+    emitted under the ``raucle/pq1`` hybrid profile: the header pins the PQ
+    profile in ``crit`` plus ``pqk``, and the signature slot is ONE base64url
+    segment over the raw Ed25519 (64 byte) + ML-DSA-65 (3309 byte) signature
+    concatenation. Both components must verify (fail-closed, no downgrade).
+    Emission is opt-in: without *hybrid* the receipt is classical and
+    verifies exactly as before."""
+    from raucle.pq import HybridSigner, pq1_header
+
     if not parents:
         raise ValueError(
             "agent_handoff is a non-root operation: pass the caller's task-root "
             "receipt id in `parents` (a parentless hand-off is not wire-valid)"
+        )
+    if hybrid is not None and not isinstance(hybrid, HybridSigner):
+        raise TypeError(
+            "hybrid must be a raucle.pq.HybridSigner built from the caller's "
+            "own Ed25519 identity key (HybridSigner.from_ed25519), so the "
+            "classical component stays bound to identity.key_id"
         )
     h = _sha256_hex(_canonical_json(skill_input if skill_input is not None else {}))
     payload: dict[str, Any] = {
@@ -138,11 +189,16 @@ def emit_handoff(
         "crit": [_RAUCLE_V1],
         _RAUCLE_V1: "provenance",
     }
+    if hybrid is not None:
+        header = pq1_header(header, hybrid.pq_key_id)
     signing_input = (
         _b64url_encode(_canonical_json(header)) + "." + _b64url_encode(_canonical_json(payload))
     ).encode("ascii")
-    sig = identity.sign(signing_input)
-    jws = signing_input.decode("ascii") + "." + _b64url_encode(sig)
+    if hybrid is not None:
+        sig = hybrid.sign_both(signing_input)
+    else:
+        sig = _b64url_encode(identity.sign(signing_input))
+    jws = signing_input.decode("ascii") + "." + sig
     return jws, "sha256:" + _sha256_hex(jws.encode("ascii"))
 
 
@@ -168,12 +224,83 @@ def _card_meta(card: dict[str, Any]) -> dict[str, Any] | None:
     return (card.get("metadata") or {}).get(RAUCLE_A2A_EXTENSION_URI)
 
 
+def _header_declares_pq1(header_b64: str) -> bool:
+    """True when the (base64url) JOSE header declares the ``raucle/pq1`` hybrid
+    profile. Fail-closed: an undecodable header is not a pq1 header."""
+    try:
+        header = json.loads(_b64url_decode(header_b64))
+    except (ValueError, TypeError):
+        return False
+    return isinstance(header, dict) and header.get(_PQ1_PROFILE) == _PQ1_ALG
+
+
+def _resolve_pq_public_key(
+    caller_card: dict[str, Any],
+    pq_public_key: Any,
+    header_b64: str,
+) -> tuple[Any, str]:
+    """The ML-DSA-65 verification key for a ``raucle/pq1`` handoff, plus an
+    optional named refusal - exactly one is usable. The explicitly supplied
+    *pq_public_key* (pinned out of band) wins; otherwise the caller card's
+    published ``pq_public_key`` is the source (the same discovery anchor that
+    carries the Ed25519 key). A receipt whose ``pqk`` header does not name
+    the resolved key is refused: an unknown PQ key fails closed."""
+    from raucle.pq import _mldsa_mod, pq_key_id_from_public_key
+
+    key = pq_public_key
+    if key is None:
+        issuer = (_card_meta(caller_card) or {}).get("issuer") or {}
+        raw_b64 = issuer.get("pq_public_key")
+        if not isinstance(raw_b64, str) or not raw_b64:
+            return None, (
+                "receipt declares the raucle/pq1 hybrid profile but no ML-DSA-65 "
+                "public key was supplied and the caller card publishes none: the "
+                "PQ leg is never skipped"
+            )
+        try:
+            key = base64.b64decode(raw_b64)
+        except (ValueError, TypeError) as exc:
+            return None, f"caller card pq_public_key is not valid base64: {exc}"
+    m = _mldsa_mod()  # PQUnavailable: distinct from a bad artefact
+    if isinstance(key, m.MLDSA65PublicKey):
+        pass  # already the right object type
+    elif isinstance(key, bytes | bytearray):
+        try:
+            key = m.MLDSA65PublicKey.from_public_bytes(bytes(key))
+        except Exception as exc:
+            return None, f"the supplied PQ key is not a usable ML-DSA-65 public key: {exc}"
+    else:
+        return None, "the supplied pq_public_key is not an ML-DSA-65 public key"
+    pqk = ""
+    try:
+        header = json.loads(_b64url_decode(header_b64))
+        if isinstance(header, dict):
+            pqk = header.get("pqk") or ""
+    except (ValueError, TypeError):
+        pqk = ""
+    if pq_key_id_from_public_key(key) != pqk:
+        return None, (
+            f"receipt pqk {pqk!r} does not name the supplied ML-DSA-65 public key "
+            "(unknown PQ key, fail-closed)"
+        )
+    return key, ""
+
+
 def _verify_jws_signature(
-    receipt_jws: str, caller_card: dict[str, Any]
+    receipt_jws: str,
+    caller_card: dict[str, Any],
+    *,
+    require_pq: bool = False,
+    pq_public_key: Any = None,
 ) -> HandoffVerdict | tuple[str, str, str]:
     """Extract the caller key, verify the JWS signature.
 
-    Returns ``(header_b64, payload_b64, sig_b64)`` on success, or a HandoffVerdict on failure.
+    Classical (``raucle/v1``) receipts verify the Ed25519 component alone.
+    Receipts whose header declares the ``raucle/pq1`` hybrid profile verify
+    BOTH components fail-closed (single-segment slot over the raw Ed25519
+    64 byte + ML-DSA-65 3309 byte concatenation); ``require_pq`` refuses a
+    classical-only receipt by name. Returns ``(header_b64, payload_b64,
+    sig_b64)`` on success, or a HandoffVerdict on failure.
     """
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -188,16 +315,34 @@ def _verify_jws_signature(
         return HandoffVerdict(False, "malformed receipt (not a compact JWS)")
     header_b64, payload_b64, sig_b64 = parts
     signing_input = (header_b64 + "." + payload_b64).encode("ascii")
+    is_pq1 = _header_declares_pq1(header_b64)
+    if require_pq and not is_pq1:
+        return HandoffVerdict(
+            False,
+            "require_pq: the receipt is not a raucle/pq1 hybrid handoff (no ML-DSA-65 component)",
+        )
     try:
         pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(pub_b64))
-        pub.verify(_b64url_decode(sig_b64), signing_input)
+        if is_pq1:
+            from raucle.pq import verify_hybrid
+
+            pq_key, refusal = _resolve_pq_public_key(caller_card, pq_public_key, header_b64)
+            if refusal:
+                return HandoffVerdict(False, refusal)
+            verify_hybrid(signing_input, sig_b64, pub, pq_key)
+        else:
+            pub.verify(_b64url_decode(sig_b64), signing_input)
+    except HybridVerificationError as exc:
+        return HandoffVerdict(False, f"hybrid handoff refused: {exc}")
     except (InvalidSignature, ValueError):
         return HandoffVerdict(False, "receipt signature did not verify against caller key")
     return header_b64, payload_b64, sig_b64
 
 
 def _verify_jose_header(header_b64: str) -> HandoffVerdict | dict[str, Any]:
-    """Parse and validate the JOSE header. Returns the header dict or a failure verdict."""
+    """Parse and validate the JOSE header. Returns the header dict or a failure verdict.
+    Accepts the classical ``raucle/v1`` header and the ``raucle/pq1`` hybrid one
+    (which additionally pins ``pqk``); anything else is refused."""
     try:
         header = json.loads(_b64url_decode(header_b64))
     except (ValueError, TypeError):
@@ -208,10 +353,21 @@ def _verify_jose_header(header_b64: str) -> HandoffVerdict | dict[str, Any]:
         return HandoffVerdict(False, f"unexpected alg {header.get('alg')!r}")
     if header.get("typ") != _EXPECTED_TYP:
         return HandoffVerdict(False, f"unexpected typ {header.get('typ')!r}")
-    if header.get("crit") != [_RAUCLE_V1] or header.get(_RAUCLE_V1) != "provenance":
+    is_pq1 = header.get(_PQ1_PROFILE) == _PQ1_ALG
+    expected_crit = [_RAUCLE_V1, _PQ1_PROFILE] if is_pq1 else [_RAUCLE_V1]
+    if header.get("crit") != expected_crit or header.get(_RAUCLE_V1) != "provenance":
         return HandoffVerdict(False, "receipt is not a Raucle provenance JWS")
-    if set(header) != {"alg", "typ", "kid", "crit", _RAUCLE_V1}:
+    expected_keys = {"alg", "typ", "kid", "crit", _RAUCLE_V1}
+    if is_pq1:
+        expected_keys |= {_PQ1_PROFILE, "pqk"}
+    if set(header) != expected_keys:
         return HandoffVerdict(False, "receipt header has unexpected members")
+    if is_pq1:
+        pqk = header.get("pqk")
+        if not isinstance(pqk, str) or len(pqk) != 16:
+            return HandoffVerdict(
+                False, "pq1 handoffs must pin a 16-hex-char 'pqk' (ML-DSA-65 key id)"
+            )
     return header
 
 
@@ -322,6 +478,8 @@ def verify_handoff(
     *,
     expected_input: Any = _UNSET,
     seen_receipt_ids: set[str] | None = None,
+    require_pq: bool = False,
+    pq_public_key: Any = None,
 ) -> HandoffVerdict:
     """Verify a hand-off receipt **offline** against the *caller's* published key
     and confirm it authorises this call on *this* (callee) card. No network.
@@ -340,9 +498,28 @@ def verify_handoff(
     rejected (idempotency). A caller-key swap is out of scope: ``caller_card``
     must be authenticated/pinned out of band (A2A discovery), which this helper
     assumes — it cannot detect a forged card.
+
+    Post-quantum (``raucle/pq1``, additive): a receipt whose header declares the
+    hybrid profile verifies BOTH the Ed25519 AND the ML-DSA-65 component
+    (fail-closed, no downgrade). ``require_pq=True`` additionally refuses a
+    classical-only receipt: a deployment that demands hybrid emission must not
+    accept the downgrade a stripped component leaves behind. The ML-DSA-65 key
+    is resolved from ``pq_public_key`` when supplied, else from the caller
+    card's published ``pq_public_key`` (the dual-key card is the discovery
+    anchor; the header's ``pqk`` must name whichever key is used). A
+    ``raucle/pq1`` receipt with no resolvable PQ key, or whose ``pqk`` names a
+    different key, is refused by name - a verifier that cannot check the PQ
+    half never accepts the receipt. A runtime without ML-DSA support raises
+    ``PQUnavailable`` instead of returning a verdict, so "not built for PQ"
+    stays distinct from "bad receipt".
     """
     # Step 1: verify caller key + JWS signature
-    sig_result = _verify_jws_signature(receipt_jws, caller_card)
+    sig_result = _verify_jws_signature(
+        receipt_jws,
+        caller_card,
+        require_pq=require_pq,
+        pq_public_key=pq_public_key,
+    )
     if isinstance(sig_result, HandoffVerdict):
         return sig_result
     header_b64, payload_b64, _sig_b64 = sig_result

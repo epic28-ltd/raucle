@@ -64,6 +64,10 @@ the Agent Card at the well-known discovery path (per A2A §8).
 
 - `issuer.public_key` is what verifiers pin to check receipts — no shared
   secret, works offline and cross-vendor.
+- An issuer that emits `raucle/pq1` hybrid receipts additionally
+  publishes `issuer.pq_public_key` (raw-bytes base64 of its ML-DSA-65
+  public key) next to `public_key` - the dual-key publish a verifier
+  checks both components of a hybrid receipt against (see §4).
 - `skill_capabilities[skillId]` (optional) binds a skill to a *proven*
   capability/policy hash (see the provenance spec §3 + the SMT-proven
   policy in raucle). Absent ⇒ receipts are emitted/verified but
@@ -122,6 +126,42 @@ under provenance spec §14, ignored by non-A2A verifiers.
    call is within a *proven* authorisation envelope, not just signed.
 5. B records the receipt; it chains into B's own provenance graph, so an
    auditor can later replay the cross-agent flow end to end.
+
+## 4. Post-quantum hand-offs (`raucle/pq1`, opt-in)
+
+The hand-off receipt is a long-horizon evidence artefact: a captured A2A
+exchange that becomes forgeable once a cryptographically relevant quantum
+computer exists is an exchange worth capturing today ("harvest now, forge
+later"). Emission is therefore optionally hybrid, mirroring the
+`raucle/pq1` receipt profile (see
+[`docs/spec/provenance/v1/pq1-hybrid.md`](../../docs/spec/provenance/v1/pq1-hybrid.md)):
+
+- **Emission (opt-in).** The Python reference emits a hybrid receipt when
+  `emit_handoff(..., hybrid=HybridSigner.from_ed25519(<the identity's
+  Ed25519 key>))` is passed. The JOSE header gains the
+  `"raucle/pq1": "ml-dsa-65"` marker in the `crit` list plus the
+  issuer's `pqk` (the ML-DSA-65 key id). The signature slot stays ONE
+  base64url segment over the raw concatenation of the two signatures:
+  Ed25519 (64 bytes) then ML-DSA-65 (3309 bytes, FIPS 204), so the
+  hand-off is still a conformant three-segment Compact JWS.
+- **Card publish.** A hybrid-capable issuer publishes
+  `issuer.pq_public_key` alongside `issuer.public_key` (§1); the card,
+  pinned out of band through A2A discovery, is the dual key source exactly
+  like the classical one.
+- **Verification (fail-closed).** `verify_handoff` verifies BOTH
+  components over the same canonical bytes; either alone is invalid. The
+  ML-DSA-65 key is taken from the explicit `pq_public_key` argument when
+  given, else from the card's published `pq_public_key`; the receipt's
+  `pqk` must name whichever key is used (an unknown PQ key is a named
+  refusal). A `raucle/pq1` receipt with no resolvable PQ key is refused:
+  a verifier that cannot check the PQ half must not accept the receipt.
+- **`require_pq`.** A deployment that demands hybrid emission sets
+  `require_pq=True`; a classical-only hand-off is then refused by name,
+  so the downgrade a stripped ML-DSA component would leave behind leaves
+  no acceptance path. There is no downgrade by design.
+- **Runtime limits.** A runtime without ML-DSA support raises
+  `PQUnavailable` from `verify_handoff` (distinct from a bad receipt);
+  it never silently passes a hybrid receipt on the classical component.
 
 ## Why this matters
 
