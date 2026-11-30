@@ -95,7 +95,7 @@ class AdminSessionManager:
         self._max_sessions = int(max_sessions)
         self._receipt_emitter = receipt_emitter
         self._sessions: dict[str, dict[str, Any]] = {}
-        self._mfa_attempts: dict[str, tuple[float, int]] = {}
+        self._mfa_attempts: dict[str, list[float]] = {}
         self._mfa_attempt_lock = threading.Lock()
 
     # -- opening ----------------------------------------------------------
@@ -127,18 +127,21 @@ class AdminSessionManager:
         """Reserve a TOTP attempt before verification, shared across caller addresses."""
         with self._mfa_attempt_lock:
             now = monotonic()
+            cutoff = now - _MFA_WINDOW_SECONDS
             self._mfa_attempts = {
-                key: attempt for key, attempt in self._mfa_attempts.items() if attempt[0] > now
+                key: attempts
+                for key, attempts in self._mfa_attempts.items()
+                if attempts[-1] > cutoff
             }
             if (
                 user_id not in self._mfa_attempts
                 and len(self._mfa_attempts) >= _MFA_MAX_TRACKED_USERS
             ):
                 raise SessionAuthError("MFA verification temporarily unavailable", status=429)
-            expires, count = self._mfa_attempts.get(user_id, (now + _MFA_WINDOW_SECONDS, 0))
-            if count >= _MFA_ATTEMPT_LIMIT:
+            attempts = [stamp for stamp in self._mfa_attempts.get(user_id, []) if stamp > cutoff]
+            if len(attempts) >= _MFA_ATTEMPT_LIMIT:
                 raise SessionAuthError("Too many MFA attempts; retry later", status=429)
-            self._mfa_attempts[user_id] = (expires, count + 1)
+            self._mfa_attempts[user_id] = [*attempts, now]
 
     def open_with_user(
         self,

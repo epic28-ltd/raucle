@@ -687,14 +687,18 @@ class TestReceiptedSessions:
             return True
 
         monkeypatch.setattr(users, "verify_totp", verify)
-        for _ in range(5):
+        assert sessions.open_with_key("a" * 40, "123456")["user"] == target
+        clock = 150.0
+        for _ in range(4):
             assert sessions.open_with_key("a" * 40, "123456")["user"] == target
         with pytest.raises(SessionAuthError, match="Too many MFA attempts") as refusal:
             sessions.open_with_key("a" * 40, "123456")
         assert refusal.value.status == 429
         assert len(checks) == 5
-        clock += 60
+        clock = 160.0
         assert sessions.open_with_key("a" * 40, "123456")["user"] == target
+        with pytest.raises(SessionAuthError, match="Too many MFA attempts"):
+            sessions.open_with_key("a" * 40, "123456")
 
     def test_expiry_enforced(self, users):
         sessions = AdminSessionManager(users, ttl_seconds=1)
