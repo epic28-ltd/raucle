@@ -88,6 +88,32 @@ completeness by themselves. A transparency log consistency proof can show growth
 signed heads, provided the verifier pins the correct operator key and retains prior checkpoints.
 A timestamp and a transparency proof therefore solve related but different problems.
 
+#### Checkpoint retention and restore policy
+
+- Store the exact signed checkpoint, its organization and log identity, and the
+  verification key and verifier version in an archive administered independently of
+  the ledger writer. Restrict checkpoint promotion to the verification operator.
+  Keep the last accepted checkpoint for each log in that archive, not in the store
+  being restored. Preserve historical keys with the evidence they verify, and
+  apply the deployment's revocation and retirement policy when selecting a key.
+- Define the checkpoint cadence and maximum unanchored interval before production.
+  Alert when the interval is exceeded, a checkpoint cannot be verified, or a
+  presented head is older than or conflicts with the retained head. Preserve the
+  retained checkpoint and the conflicting evidence for investigation; do not
+  promote a checkpoint on any verification failure.
+- On restore, verify archived receipts and segment seals against the independently
+  supplied trust roots, then rebuild the index from the verified records. Check
+  externally anchored artifacts at their actual boundary: compare an audit-chain
+  head with its independently retained statement, and verify registered receipt
+  digests with their hosted inclusion proofs. Neither check establishes that all
+  restored receipt segments were registered.
+- For hosted log growth, call `verify_log_consistency` with the pinned operator key,
+  expected organization, and `retained_checkpoint_jws` from the independent archive.
+  If there is no growth, require the presented checkpoint to match the retained
+  checkpoint exactly. Treat a missing independent checkpoint as an unverified
+  restore boundary. Promote a newer checkpoint only after the proof passes and the
+  new checkpoint has been durably retained.
+
 ### 4. State the guarantee boundaries
 
 | Threat | Existing control | Residual / required follow-up |
@@ -112,7 +138,11 @@ A timestamp and a transparency proof therefore solve related but different probl
 ## Required validation
 
 - Test signed and unsigned segment seals, tampered metadata and retired-key verification.
-- Demonstrate restore from archived segments and verify against an independently retained head.
+- The archive restore regression in `tests/test_receipt_store_crash_recovery.py`
+  restores sealed segments into an empty directory, verifies receipt signatures
+  and seals against a separately supplied key, and checks receipt lookup.
+  Production restore drills must also verify independently retained head evidence
+  for the applicable anchored artifact. A segment seal does not anchor the store.
 - Demonstrate rollback detection when the presented head is older than a retained checkpoint.
 - Document exactly which chain artifact each SCITT and hosted transparency integration anchors.
 - Benchmark hash-chain proof size and verification cost at increasing log sizes before deciding

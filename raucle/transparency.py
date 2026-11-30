@@ -994,6 +994,7 @@ def verify_log_consistency(
     *,
     operator_public_key_pem: str,
     org: str | None = None,
+    retained_checkpoint_jws: str | None = None,
 ) -> LogVerification:
     """Verify a consistency proof offline: the log grew append-only
     between two signed heads.
@@ -1005,10 +1006,23 @@ def verify_log_consistency(
     head, the last is the to-checkpoint's signed head, and every entry
     between binds and links. As with inclusion, the operator key is
     the pinned parameter, never the proof's rider.
+
+    To verify continuity from an independently retained checkpoint, pass
+    its exact compact JWS as ``retained_checkpoint_jws``. A different
+    starting checkpoint is rejected even if signed by the pinned operator.
+    Omitting this parameter verifies only the two heads in the proof.
     """
     refusal = _log_consistency_shape_refusal(proof)
     if refusal:
         return LogVerification(STATUS_LOG_MALFORMED, [refusal])
+    if (
+        retained_checkpoint_jws is not None
+        and proof["from_checkpoint_jws"] != retained_checkpoint_jws
+    ):
+        return LogVerification(
+            STATUS_LOG_HEAD_MISMATCH,
+            ["the proof's from-checkpoint does not match the retained checkpoint"],
+        )
     entries = proof["entries"]
     entry_refusals = [r for r in (_log_entry_refusal(e) for e in entries) if r]
     if entry_refusals:

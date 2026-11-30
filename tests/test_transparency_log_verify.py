@@ -310,6 +310,29 @@ def test_consistency_round_trip():
     assert result.size == 3
 
 
+def test_consistency_requires_the_exact_retained_checkpoint_when_pinned():
+    private, pem = _signer()
+    entries = _build_log(private)
+    proof = _consistency_proof(private, entries)
+    retained = proof["from_checkpoint_jws"]
+    result = verify_log_consistency(
+        proof, operator_public_key_pem=pem, retained_checkpoint_jws=retained
+    )
+    assert result.status == STATUS_LOG_CONSISTENT, result.reasons
+
+    # A newer starting point is valid on its own, but skips the pinned boundary.
+    later_proof = _consistency_proof(private, entries, from_size=2)
+    assert (
+        verify_log_consistency(later_proof, operator_public_key_pem=pem).status
+        == STATUS_LOG_CONSISTENT
+    )
+    result = verify_log_consistency(
+        later_proof, operator_public_key_pem=pem, retained_checkpoint_jws=retained
+    )
+    assert result.status == STATUS_LOG_HEAD_MISMATCH
+    assert "does not match the retained checkpoint" in result.reasons[0]
+
+
 def test_consistency_detects_a_rewritten_old_head():
     private, pem = _signer()
     entries = _build_log(private)
