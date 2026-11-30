@@ -1,0 +1,1 @@
+- Bound key-based admin session TOTP attempts per account within each gateway process.
