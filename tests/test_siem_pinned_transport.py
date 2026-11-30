@@ -137,6 +137,8 @@ class TestConnectTimePinning:
                 return [(socket.AF_INET, "93.184.216.34")]
             return [(socket.AF_INET, "10.0.0.9")]
 
+        monkeypatch.setenv("http_proxy", "http://proxy.invalid:8080")
+        monkeypatch.setenv("no_proxy", "")
         monkeypatch.setattr(siem_pinned, "resolve_siem_host", flapping)
         _no_real_dial(monkeypatch)
         forwarder = _forwarder(tmp_path, url="http://collector.example.com:8088/")
@@ -251,3 +253,15 @@ class TestPinnedSessionWiring:
         assert forwarder._session is None
         assert forwarder._session_built is False
         assert len(forwarder._buffer) == 1
+
+
+def test_pinned_session_preserves_custom_ca_bundle(monkeypatch):
+    from raucle.siem_pinned import build_pinned_session
+
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/etc/siem/ca.pem")
+    monkeypatch.setenv("CURL_CA_BUNDLE", "/etc/alternate/ca.pem")
+    with build_pinned_session() as session:
+        assert session.verify == "/etc/siem/ca.pem"
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE")
+    with build_pinned_session() as session:
+        assert session.verify == "/etc/alternate/ca.pem"

@@ -468,6 +468,36 @@ def test_guard_function_sync_variant_gates(guard_env):
         set_in_force_token(None)
 
 
+def test_guard_function_checks_positional_and_default_arguments(guard_env):
+    issuer, gate, sink, _signer, log = guard_env
+
+    def transfer(to: str, amount: int = 100) -> str:
+        return plain_transfer(to=to, amount=amount)
+
+    token = issuer.mint(
+        agent_id="agent:billing",
+        tool="transfer",
+        constraints={"forbidden_values": {"to": ["acct:blocked"], "amount": [100]}},
+        ttl_seconds=60,
+    )
+    gated = guard_function(transfer, gate=gate, sink=sink, agent_id="agent:billing")
+    set_in_force_token(token)
+    try:
+        with pytest.raises(CapabilityDenied):
+            gated("acct:blocked", 50)
+        with pytest.raises(CapabilityDenied):
+            gated("acct:ok")
+        assert _GuardBody.calls == []
+        assert gated("acct:ok", 50) == "TRANSFERRED 50 -> acct:ok"
+        assert [receipt["decision"] for receipt in _guard_receipts(log)] == [
+            "DENY",
+            "DENY",
+            "ALLOW",
+        ]
+    finally:
+        set_in_force_token(None)
+
+
 @pytest.mark.asyncio
 async def test_guard_function_async_variant_gates(guard_env):
     issuer, gate, sink, _signer, log = guard_env

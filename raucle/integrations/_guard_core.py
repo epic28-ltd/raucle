@@ -120,21 +120,26 @@ def declares_ctx_param(fn: Any, needle: str) -> bool:
     return needle in text
 
 
-def gate_args(args: tuple[Any, ...], kwargs: dict[str, Any], needs_ctx: bool) -> dict[str, Any]:
-    """Present the invocation to the gate in a canonical shape.
-
-    The run context is never part of the hashed call args (it is the
-    vehicle, not the payload); positional args are folded in by index so
-    a positional call cannot slip past constraint evaluation.
-    """
-    if needs_ctx and args:
-        args = args[1:]
-    if kwargs and not args:
-        return dict(kwargs)
-    if args and not kwargs and len(args) == 1:
-        return {"input": args[0]}
-    combined: dict[str, Any] = {}
-    for i, value in enumerate(args):
-        combined[str(i)] = value
-    combined.update(kwargs)
-    return combined
+def bind_call(
+    signature: inspect.Signature,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    context_param: str | None,
+) -> tuple[dict[str, Any], Any]:
+    """Resolve policy argument names and defaults from the executed signature."""
+    bound = signature.bind(*args, **kwargs)
+    bound.apply_defaults()
+    ctx = bound.arguments.pop(context_param) if context_param is not None else None
+    call_args: dict[str, Any] = {}
+    for name, value in bound.arguments.items():
+        kind = signature.parameters[name].kind
+        if kind is inspect.Parameter.VAR_POSITIONAL:
+            fields = {str(index): member for index, member in enumerate(value)}
+        elif kind is inspect.Parameter.VAR_KEYWORD:
+            fields = value
+        else:
+            fields = {name: value}
+        if call_args.keys() & fields.keys():
+            raise TypeError("ambiguous tool argument names")
+        call_args.update(fields)
+    return call_args, ctx

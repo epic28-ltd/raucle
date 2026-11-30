@@ -120,9 +120,7 @@ def run_boot_selftest(gateway: Any) -> dict[str, Any]:
         gateway._policy_rules = {**saved_index, BOOT_SELFTEST_TOOL: [rule]}
         gateway._tokens = {
             **saved_tokens,
-            BOOT_SELFTEST_TOOL: gateway._issuer.mint(  # type: ignore[attr-defined]
-                **rule.to_mint_kwargs()
-            ),
+            BOOT_SELFTEST_TOOL: {id(rule): gateway._mint_for_rule(rule)},
         }
 
         # ------------------------------------------------------------------
