@@ -65,10 +65,10 @@ from raucle.audit import HashChainSink, NullSink
 from raucle.capability import Capability, CapabilityGate, GateDecision
 from raucle.integrations._guard_core import (
     CapabilityDenied,
+    bind_call,
     declares_ctx_param,
     emit_receipt,
     evaluate_gate,
-    gate_args,
 )
 from raucle.scanner import Scanner
 
@@ -367,11 +367,13 @@ def guard_function(
             "Install with: pip install 'openai-agents'"
         )
     tool_name = getattr(fn, "__name__", None) or "<unknown>"
-    needs_ctx = declares_ctx_param(fn, "RunContextWrapper")
+    signature = inspect.signature(fn)
+    context_param = (
+        next(iter(signature.parameters)) if declares_ctx_param(fn, "RunContextWrapper") else None
+    )
 
     def _decide(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
-        ctx = args[0] if needs_ctx and args and hasattr(args[0], "context") else None
-        call_args = gate_args(args, kwargs, needs_ctx)
+        call_args, ctx = bind_call(signature, args, kwargs, context_param)
         _decide_call(
             gate=gate,
             sink=sink,
