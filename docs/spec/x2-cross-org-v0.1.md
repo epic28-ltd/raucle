@@ -33,7 +33,10 @@ pinned key, never through anything riding the artifact.
    through the registry: an unknown key or a revoked key is a named,
    fail-closed refusal. The signatures are then verified by the same
    machinery an auditor runs (Python: `ProvenanceVerifier`; the page: the
-   shipped `verifyChainText`, unchanged).
+   shipped `verifyChainText`, unchanged). In the hybrid (`raucle/pq1`)
+   profile the receipt's `pqk` resolves the same way (registry dual-key
+   publish, or explicit `pq_public_keys`); the page does not verify
+   ML-DSA-65 and refuses pq1 receipts, as below.
 3. **The scope leg (what was allowed).** When the registry record's
    metadata carries the org's published capability statement, the receipt
    is held to it: the statement must bind the SAME key (a statement for
@@ -98,6 +101,19 @@ legs, so the click path a human uses is exercised, not just the core.
 - **PQ hybrids stay refused in-browser.** Receipts declaring `raucle/pq1`
   are denied with that named reason, exactly as in slice 1: a partially
   verified hybrid must never be reported as verified.
+
+  The Python library, however, now verifies `raucle/pq1` receipts in this
+  same cross-org path: the ML-DSA-65 key id a hybrid receipt declares
+  (`pqk`) resolves through the registry's dual-key publish (or an explicit
+  `pq_public_keys` mapping) before any signature runs, the receipt then
+  verifies under BOTH the Ed25519 and the ML-DSA-65 components, and
+  `require_pq=True` refuses a classical-only chain. An unknown PQ key and
+  a revoked PQ key are separate named, fail-closed refusals; a runtime
+  without ML-DSA raises `PQUnavailable` from the receipt leg. The browser
+  keeps refusing `raucle/pq1` receipts because WebCrypto offers no
+  ML-DSA: until a PQ implementation is vendored, a hybrid receipt is
+  verifiable server-side and honestly refused in-browser, never
+  partially verified in either.
 - **The registry text and network loaders now reject duplicate JSON keys**
   (the file path always did). A crafted entry with duplicate keys must not
   smuggle a `key_id` past integrity checks.
