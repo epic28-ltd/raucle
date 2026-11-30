@@ -28,6 +28,7 @@ Fail-closed fixes these tests pin (all in ``raucle.receipt_store``):
 
 import json
 import os
+import shutil
 
 import pytest
 
@@ -403,6 +404,41 @@ class TestSealedSegmentVerifyAfterRecovery:
         # record-level verification, not silently re-sealed.
         meta = json.loads((segdir / (seg_path.name + ".meta")).read_text())
         assert verify_seal_meta(meta, gw.gate_identity.public_key_pem()).verified is True
+
+    def test_restore_sealed_segments_from_archive_with_independent_trust_root(self, tmp_path):
+        gw, segdir, sealed = self._store_with_sealed_segments(tmp_path)
+        public_key = gw.gate_identity.public_key_pem()
+        verifier = _verifier(gw)
+        archive_dir = tmp_path / "archive"
+        archive_dir.mkdir()
+        for segment in sealed:
+            shutil.copy2(segment, archive_dir / segment.name)
+            meta_name = segment.name + ".meta"
+            shutil.copy2(segdir / meta_name, archive_dir / meta_name)
+
+        restore_dir = tmp_path / "restore"
+        shutil.copytree(archive_dir, restore_dir)
+        receipt_hashes = set()
+        for segment in sealed:
+            restored = restore_dir / segment.name
+            meta = json.loads(restored.with_suffix(".jsonl.meta").read_text(encoding="utf-8"))
+            verdict = verify_seal_meta(meta, public_key)
+            assert verdict.verified is True, verdict.reason
+            report = verifier.verify_chain(restored)
+            assert report.valid, report.errors
+            records = [
+                json.loads(line)
+                for line in restored.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            assert meta["receipt_count"] == len(records) == report.receipt_count
+            assert meta["last_receipt_hash"] == records[-1]["receipt_hash"]
+            receipt_hashes.update(record["receipt_hash"] for record in records)
+
+        store = SegmentedReceiptStore(base_dir=restore_dir)
+        assert store.total_receipt_count() == len(receipt_hashes)
+        for receipt_hash in receipt_hashes:
+            assert store.find_by_hash(receipt_hash) is not None
 
     def test_truncated_record_in_sealed_segment_caught_on_verify(self, tmp_path):
         gw, segdir, sealed = self._store_with_sealed_segments(tmp_path)

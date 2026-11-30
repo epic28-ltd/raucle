@@ -32,6 +32,7 @@ must hold to prove one element, on top of the pinned public key):
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -93,10 +94,10 @@ def _bench_receipt_chains(tmp_path: Path) -> list[dict]:
     return rows
 
 
-def _bench_log_proofs() -> list[dict]:
+def _bench_log_proofs(scales: tuple[int, ...] = _LOG_SCALES) -> list[dict]:
     _priv, op_pem = log_operator_key()
     rows = []
-    for size in _LOG_SCALES:
+    for size in scales:
         entries = log_entries(count=size)
         inclusion = inclusion_proof(entries, target=1)
         start = time.perf_counter()
@@ -190,3 +191,13 @@ def test_bench_scales_are_deterministic():
     assert _SCALES == (16, 48, 96)
     assert _LOG_SCALES == (64, 256)
     assert _AUDIT_EVENTS == (64, 512)
+
+
+@pytest.mark.skipif(
+    os.environ.get("RAUCLE_BENCH_ENTERPRISE") != "1",
+    reason="opt-in benchmark that builds large in-memory log proofs",
+)
+def test_bench_enterprise_log_proof_cost():
+    print(_HEADER)
+    for row in _bench_log_proofs((10_000, 100_000)):
+        print(_ROW.format(**row))
