@@ -138,7 +138,11 @@ A timestamp and a transparency proof therefore solve related but different probl
 ## Required validation
 
 - Test signed and unsigned segment seals, tampered metadata and retired-key verification.
-- Demonstrate restore from archived segments and verify against an independently retained head.
+- The archive restore regression in `tests/test_receipt_store_crash_recovery.py`
+  restores sealed segments into an empty directory, verifies receipt signatures
+  and seals against a separately supplied key, and checks receipt lookup.
+  Production restore drills must also verify independently retained head evidence
+  for the applicable anchored artifact. A segment seal does not anchor the store.
 - Demonstrate rollback detection when the presented head is older than a retained checkpoint.
 - Document exactly which chain artifact each SCITT and hosted transparency integration anchors.
 - Benchmark hash-chain proof size and verification cost at increasing log sizes before deciding
