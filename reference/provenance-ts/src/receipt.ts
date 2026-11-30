@@ -10,8 +10,10 @@
  * (`"sha256:" + hex(sha256(jws))`). A receipt emitted here verifies in
  * the other reference implementations and yields the identical id.
  *
- * Zero runtime dependencies — uses Node's webcrypto for Ed25519 and
- * SHA-256.
+ * Zero third-party crypto dependencies on the classical path: this file
+ * uses only Node's webcrypto for Ed25519 and SHA-256. The pq1 hybrid
+ * verifier (src/pq.ts) adds @noble/post-quantum for the ML-DSA-65
+ * component; see the README dependencies statement.
  */
 
 import { webcrypto } from 'node:crypto'
