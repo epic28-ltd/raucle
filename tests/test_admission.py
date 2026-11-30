@@ -312,3 +312,21 @@ class TestGateAdmission:
         """Without admission configured, calls behave exactly as before."""
         result = gw.check_tool_call("lookup_balance", {"account": "ACC-001"}, agent_id="agent:svc")
         assert result["decision"] == "allow"
+
+
+    def test_enforcement_without_registry_refuses_at_gate(self, gw):
+        gw.config.admission_enforce = True
+        gw.config.agent_registry_file = ""
+        result = gw.check_tool_call("lookup_balance", {"account": "ACC-001"}, agent_id="agent:svc")
+        assert result["decision"] == "deny"
+        assert result["reason"] == "admission refused: admission registry not configured"
+        assert result["receipt_id"].startswith("sha256:")
+
+    def test_enforcement_without_trust_key_refuses_at_gate(self, enforced_gw):
+        enforced_gw.config.agent_registry_public_key = ""
+        result = enforced_gw.check_tool_call(
+            "lookup_balance", {"account": "ACC-001"}, agent_id="agent:svc"
+        )
+        assert result["decision"] == "deny"
+        assert result["reason"] == "admission refused: admission trust key not configured"
+        assert result["receipt_id"].startswith("sha256:")

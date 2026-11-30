@@ -777,7 +777,11 @@ def test_registry_outage_refuses_handshake_and_ack(two_orgs, replay_store, monke
 
     monkeypatch.setattr(reg, "resolve", broken)
     result = accept_call(
-        req, registry=reg, responder_signer=resp_b, responder_id="org-b.gateway", replay=replay_store
+        req,
+        registry=reg,
+        responder_signer=resp_b,
+        responder_id="org-b.gateway",
+        replay=replay_store,
     )
     assert not result.accepted
     assert result.reason == "trust registry unavailable (fail-closed)"
