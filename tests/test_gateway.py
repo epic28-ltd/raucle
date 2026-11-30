@@ -424,7 +424,7 @@ policies:
             )
         assert denied["decision"] == "deny"
         assert denied["reason"] == "policy denied"
-        assert not denied.get("approval_id")
+        assert "approval_id" not in denied
         assert denied["receipt_id"]
         assert approval.status == "approved"
 
@@ -444,7 +444,7 @@ policies:
         )
         assert result["decision"] == "deny"
         assert result["reason"].startswith("approval refused:")
-        assert not result.get("approval_id")
+        assert "approval_id" not in result
 
     def test_expired_token_signer_failure_denies_without_stale_token(
         self, gateway_with_policies, monkeypatch
