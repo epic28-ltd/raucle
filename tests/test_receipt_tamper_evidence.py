@@ -389,12 +389,8 @@ class TestAnchoredRollbackAndEquivocation:
         assert fork.status == STATUS_LOG_HEAD_MISMATCH, fork.reasons
 
     def test_two_forks_without_retained_material_both_verify(self, tmp_path):
-        """Honest-limit pin (GAP row): with NO retained registration
-        proof (and no retained-checkpoint comparison in the verifier),
-        two forks signed by the same pinned key each verify alone. The
-        documented control is independent retention compared against
-        retained material - a follow-up would add that comparison to the
-        verifier API; until then this layer cannot name a fork alone."""
+        """Two signed forks verify alone; retention lets a verifier refuse
+        continuity claims that start after the histories already diverge."""
         from tests.test_transparency_log_verify import _digest, _entry
 
         _genesis = "sha256:" + "0" * 64
@@ -414,6 +410,17 @@ class TestAnchoredRollbackAndEquivocation:
         )
         assert original.status == STATUS_LOG_INCLUDED, original.reasons
         assert fork.status == STATUS_LOG_INCLUDED, fork.reasons
+
+        retained = make_consistency_proof(entries, from_size=2)["from_checkpoint_jws"]
+        forked_growth = make_consistency_proof(forked, from_size=2)
+        assert (
+            verify_log_consistency(forked_growth, operator_public_key_pem=op_pem).status
+            == STATUS_LOG_CONSISTENT
+        )
+        result = verify_log_consistency(
+            forked_growth, operator_public_key_pem=op_pem, retained_checkpoint_jws=retained
+        )
+        assert result.status == STATUS_LOG_HEAD_MISMATCH, result.reasons
 
     def test_consistency_growth_binding_refuses_a_rewritten_applied_segment(self, tmp_path):
         """The growth binding: a presented appended segment that does not
