@@ -11,6 +11,7 @@ cryptography = pytest.importorskip("cryptography")
 
 from raucle.provenance import AgentIdentity, ProvenanceLogger, ProvenanceVerifier
 from raucle.replay import InputStore, Replayer, StoredInput, _hash_text
+from raucle.replay_batch import SamplePlan, select_sample
 from raucle.scanner import Scanner
 
 # ---------------------------------------------------------------------------
@@ -170,6 +171,31 @@ class TestReplayer:
             replayer = Replayer(Scanner(mode="standard"), store, verifier=verifier)
             with pytest.raises(ValueError, match="signer is untrusted"):
                 replayer.replay_chain(chain_path)
+
+    @pytest.mark.parametrize("problem", ["hash", "unsigned", "malformed"])
+    def test_reference_and_batch_replay_refuse_invalid_evidence(self, tmp_path, problem):
+        chain_path, store_path, identity = self._record_chain(tmp_path, [("hello", "CLEAN")])
+        row = json.loads(chain_path.read_text(encoding="utf-8").splitlines()[0])
+        if problem == "hash":
+            row["receipt_hash"] = ""
+            line, error = json.dumps(row), "receipt hash does not match"
+        elif problem == "unsigned":
+            row.pop("jws")
+            line, error = json.dumps(row), "requires a signed receipt"
+        else:
+            line, error = "{", "Expecting property name"
+        with chain_path.open("a", encoding="utf-8") as chain:
+            chain.write(line + "\n")
+
+        verifier = ProvenanceVerifier({identity.key_id: identity.public_key_pem()})
+        with InputStore.open(store_path) as store:
+            replayer = Replayer(Scanner(mode="standard"), store, verifier=verifier)
+            with pytest.raises(ValueError, match=error):
+                replayer.replay_chain(chain_path)
+            with pytest.raises(ValueError, match=error):
+                select_sample(
+                    chain_path, store, SamplePlan(strategy="recent", limit=1), verifier=verifier
+                )
 
     def test_replay_with_stricter_policy_flags_more(self, tmp_path):
         # Use a prompt that permissive lets through but strict catches.

@@ -3470,7 +3470,7 @@ def _cmd_provenance_replay(args: argparse.Namespace) -> int:
             replayer = Replayer(scanner, store, verifier=verifier, policy_label=policy_label)
             result = replayer.replay_chain(chain_path)
     except (OSError, ValueError, KeyError) as exc:
-        print(f"Error verifying replay evidence: {exc}", file=sys.stderr)
+        print(f"Error during replay: {exc}", file=sys.stderr)
         return 1
 
     if args.format == "json":
