@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "raucle"
-version = "0.23.9"
+version = "0.24.0"
 description = "Verifiable agent accountability: hybrid post-quantum capability receipts (Ed25519 + ML-DSA-65) and formal proofs for LLM agent activity, with offline and cross-org verification"
 readme = "README.md"
 license = "Apache-2.0"

@@ -10296,7 +10296,7 @@ wheels = [
 
 [[package]]
 name = "raucle"
-version = "0.23.9"
+version = "0.24.0"
 source = { editable = "." }
 
 [package.optional-dependencies]

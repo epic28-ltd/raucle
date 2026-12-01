@@ -2,7 +2,7 @@
   "body": {
     "kind": "raucle-audit-export/v1",
     "generated_at": 1762500000,
-    "tool_version": "0.23.9",
+    "tool_version": "0.24.0",
     "chain_verdict": {
       "valid": true,
       "receipt_count": 3,
@@ -24,8 +24,8 @@
           "chain verified clean for this node's receipts"
         ],
         "receipt_hashes": [
-          "sha256:877bdd4b75ca31bad9f8381429f983bf14f4eb2323bef8520408c4ed99d40f20",
-          "sha256:c1ca2bb4af83e0ec3aae02472d50c552200689ed68972631ef9019c3250e6b71"
+          "sha256:46449ef8d38d6459933e7e66662bcbedbb4b1bd85a6962daaa1e3e226c291560",
+          "sha256:b74cb9cf30ad861764c274c1db3387fdd7733cdfa4ad69979e3e7e7c198cb0f6"
         ],
         "proof_certificate": "",
         "proof_status": "",
@@ -40,7 +40,7 @@
           "chain verified clean for this node's receipts"
         ],
         "receipt_hashes": [
-          "sha256:a786d6770f52e9275d3ca3d9a614627874e68da0cbb3f73fcf2587482716e06d"
+          "sha256:1a1d7705a4dbd850bc4b269808ba56db8d4d6a4c3a003afa2dc545a66dcf6e6d"
         ],
         "proof_certificate": "",
         "proof_status": "",
@@ -58,15 +58,15 @@
       "red": 0
     },
     "input_hashes": {
-      "chain_sha256": "sha256:00fc9afedc8d1ad9bb23e79bb984475fe028cc3ffe34adab43351cdf3075e52a",
+      "chain_sha256": "sha256:b5380f87f161d3acaea546dee71190a754770b8edfa6ba36ae99f2ec508b9644",
       "public_keys": {
-        "43bc059e82435e80": "sha256:43bc059e82435e80e3eed91ab363f4d30bb8afac9520575408e6fd3a6d17406c"
+        "6896122b1a7bb81e": "sha256:6896122b1a7bb81e4cbf294a2f366376a537ca6a82308be933966978cc2c47f6"
       },
       "capability_statements": {},
       "proofs": []
     }
   },
-  "signature": "ed25519:97525d5c03cd1740c79d87441a21d5eaf81ddc611dc2b05f187e7777d556c0db1a909147b9db4a2f061b1c3500409ca9f7bb4a283d2c26d4da026aab4aa9d104",
-  "signer_key_id": "b09c3fbe65acd50a",
-  "signer_public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAOHZBbjCEY7E0SVedoMpZtzISq5LBU8Xfp/TT1M7HocM=\n-----END PUBLIC KEY-----\n"
+  "signature": "ed25519:2852b7473a35a675266f1332b25348fe24a93d8e1dbb4a3c955361588abe14227bdeee320acb11f5b27082549512168dc19e7ed699ed4bbc8135c934dfdbd708",
+  "signer_key_id": "8c8981c6da0c0ab3",
+  "signer_public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA6TR+dd0TRUdhNYSvzdAGtGYi3r8genraVk3CUcHy4+Y=\n-----END PUBLIC KEY-----\n"
 }
