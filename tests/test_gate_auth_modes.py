@@ -236,8 +236,9 @@ class TestAuthTokenMode:
 
 
 class TestIssuerRegistryTrust:
-    def test_required_mode_accepts_only_operator_sealed_registry(
-        self, base_config, tmp_path, monkeypatch
+    @pytest.mark.parametrize("mode", ["required", "advisory"])
+    def test_operator_seal_cannot_be_removed_after_verification(
+        self, base_config, tmp_path, monkeypatch, mode
     ):
         from raucle.audit import Ed25519Signer
         from raucle.errors import PolicySealRefused
@@ -247,11 +248,12 @@ class TestIssuerRegistryTrust:
         key = tmp_path / "operator.pem"
         key.write_bytes(signer.public_key_pem())
         monkeypatch.setenv("RAUCLE_POLICY_SEAL_PUBLIC_KEY", str(key))
-        monkeypatch.setenv("RAUCLE_POLICY_SEALING", "required")
+        monkeypatch.setenv("RAUCLE_POLICY_SEALING", mode)
         issuer, _, registry = _registry_and_token(tmp_path)
         gateway = RaucleGateway(base_config)
-        with pytest.raises(PolicySealRefused, match="valid operator seal"):
-            gateway._load_caller_issuers()
+        if mode == "required":
+            with pytest.raises(PolicySealRefused, match="valid operator seal"):
+                gateway._load_caller_issuers()
         seal_file(base_config.registry_path, signer)
         assert gateway._load_caller_issuers() == registry.as_issuer_map()
         assert issuer.key_id in gateway._load_caller_issuers()
