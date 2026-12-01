@@ -1,0 +1,1 @@
+- Bound PDF scan text accumulation and apply per-scan decoder limits when supported by pypdf. Refuse incomplete scans when page extraction fails.
