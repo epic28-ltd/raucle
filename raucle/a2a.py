@@ -397,6 +397,18 @@ def _check_replay_and_binding(
     expected_input: Any,
 ) -> HandoffVerdict | None:
     """Check replay protection and input binding. Returns a failure verdict or None."""
+    if expected_input is _UNSET:
+        return HandoffVerdict(
+            False, "actual skill input is required", receipt_id=receipt_id, payload=payload
+        )
+    want = _sha256_hex(_canonical_json(expected_input if expected_input is not None else {}))
+    if payload.get("input_hash") != want:
+        return HandoffVerdict(
+            False,
+            "receipt input_hash does not bind the actual skill input (replay/substitution)",
+            receipt_id=receipt_id,
+            payload=payload,
+        )
     if seen_receipt_ids is not None:
         # Reserve the id up front (record-before-validate) so there is no
         # check-then-add gap inside this call. For CONCURRENT callees the store
@@ -411,15 +423,6 @@ def _check_replay_and_binding(
                 payload=payload,
             )
         seen_receipt_ids.add(receipt_id)
-    if expected_input is not _UNSET:
-        want = _sha256_hex(_canonical_json(expected_input if expected_input is not None else {}))
-        if payload.get("input_hash") != want:
-            return HandoffVerdict(
-                False,
-                "receipt input_hash does not bind the actual skill input (replay/substitution)",
-                receipt_id=receipt_id,
-                payload=payload,
-            )
     return None
 
 
@@ -490,7 +493,7 @@ def verify_handoff(
     target matches this agent's URL → skill is advertised → if the callee binds
     the skill to a capability hash, the receipt must cite it.
 
-    Binding the call (anti-replay / anti-substitution): pass ``expected_input`` —
+    Binding the call requires ``expected_input`` —
     the exact skill input this callee is about to execute — and the receipt's
     ``input_hash`` must match it, so a receipt signed for one call cannot be
     replayed against a different input. For replay of the *same* input, pass a
@@ -536,11 +539,11 @@ def verify_handoff(
         return payload_result
     payload = payload_result
 
-    # Step 4: replay protection and input binding
+    # Check the target and skill before recording the receipt as seen.
     receipt_id = "sha256:" + _sha256_hex(receipt_jws.encode("ascii"))
-    replay_error = _check_replay_and_binding(receipt_id, payload, seen_receipt_ids, expected_input)
-    if replay_error is not None:
-        return replay_error
+    verdict = _verify_handoff_semantics(payload, callee_card, receipt_id)
+    if not verdict.ok:
+        return verdict
 
-    # Step 5: verify handoff semantics (operation, target, skill, capability)
-    return _verify_handoff_semantics(payload, callee_card, receipt_id)
+    replay_error = _check_replay_and_binding(receipt_id, payload, seen_receipt_ids, expected_input)
+    return verdict if replay_error is None else replay_error

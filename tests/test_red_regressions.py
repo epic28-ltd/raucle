@@ -85,6 +85,41 @@ def test_red013_oversized_payload_rejected_413(gate):
     assert "size bound" in resp.text
 
 
+def test_gate_wire_body_limit_applies_before_json_parsing(gate, monkeypatch):
+    client, tmp_path = gate
+    monkeypatch.setenv("RAUCLE_GATE_MAX_PAYLOAD_CHARS", "500")
+    body = b'{"tool":"unbounded_tool","args":{},"agent_id":"agent:big"}'
+    response = client.post(
+        "/gate", content=b" " * 72_000 + body, headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 413
+    assert response.json() == {"detail": "request body exceeds the gate byte size bound"}
+    assert not (tmp_path / "receipts.jsonl").exists()
+
+
+@pytest.mark.asyncio
+async def test_gate_wire_body_limit_counts_streamed_chunks(gate, monkeypatch):
+    from httpx import ASGITransport, AsyncClient
+
+    client, tmp_path = gate
+    monkeypatch.setenv("RAUCLE_GATE_MAX_PAYLOAD_CHARS", "500")
+
+    async def chunks():
+        yield b" " * 36_000
+        yield b" " * 36_000
+        yield b"{}"
+
+    async with AsyncClient(
+        transport=ASGITransport(app=client.app), base_url="http://testserver"
+    ) as stream_client:
+        response = await stream_client.post(
+            "/gate", content=chunks(), headers={"Content-Type": "application/json"}
+        )
+    assert response.status_code == 413
+    assert "size bound" in response.json()["detail"]
+    assert not (tmp_path / "receipts.jsonl").exists()
+
+
 def test_red013_normal_payload_still_processes(gate):
     client, _ = gate
     resp = _post_gate(client, "unbounded_tool", {"marker": "ok", "blob": "A" * 1000}, "agent:big")
