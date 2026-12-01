@@ -1,6 +1,6 @@
 {
   "all_passed": true,
-  "data_digest": "sha256:7ed5a71b841dcbc888e9d7db208ec325095f5fbe408bb9afb4f427612a4134c4",
+  "data_digest": "sha256:3212a9792956d64b09c955037760c16843f8510758c8c74c4ce56062fc827b47",
   "schema_version": "raucle-conformance/v1",
   "suites": [
     {
@@ -39,5 +39,5 @@
       "vectors": null
     }
   ],
-  "tool_version": "0.23.9"
+  "tool_version": "0.24.0"
 }
