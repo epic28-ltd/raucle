@@ -1,0 +1,1 @@
+- Limit gateway statistics to 1,024 distinct tool names of up to 256 characters while preserving aggregate decision and latency totals.
