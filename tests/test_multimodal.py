@@ -264,3 +264,64 @@ class TestPDFScanning:
             MultimodalScanner(Scanner()).scan_pdf(pdf_path)
         if original_config is not None:
             assert pypdf.get_configuration() is original_config
+
+
+class TestPDFExtractionControl:
+    def test_scoped_limits_and_page_failure(self, tmp_path, monkeypatch):
+        import sys
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+
+        pdf = tmp_path / "document.pdf"
+        pdf.write_bytes(b"fixture")
+        initial = SimpleNamespace(
+            zlib_maximum_output_length=32 * 1024 * 1024,
+            lzw_maximum_output_length=1024,
+        )
+        current = initial
+
+        @contextmanager
+        def apply_configuration(**bounds):
+            nonlocal current
+            current = SimpleNamespace(**bounds)
+            try:
+                yield current
+            finally:
+                current = initial
+
+        def extract_text():
+            assert current.zlib_maximum_output_length == 8 * 1024 * 1024
+            assert current.lzw_maximum_output_length == 1024
+            raise ValueError("page text unavailable")
+
+        page = SimpleNamespace(extract_text=extract_text)
+        monkeypatch.setitem(
+            sys.modules,
+            "pypdf",
+            SimpleNamespace(
+                PdfReader=lambda path: SimpleNamespace(pages=[page]),
+                get_configuration=lambda: current,
+                apply_configuration=apply_configuration,
+            ),
+        )
+        with pytest.raises(ValueError, match="page text unavailable"):
+            MultimodalScanner(Scanner()).scan_pdf(pdf)
+        assert current is initial
+
+    def test_legacy_parser_honours_accumulated_text_budget(self, tmp_path, monkeypatch):
+        import sys
+        from types import SimpleNamespace
+
+        pdf = tmp_path / "document.pdf"
+        pdf.write_bytes(b"fixture")
+        page = SimpleNamespace(extract_text=lambda: "text")
+        monkeypatch.setitem(
+            sys.modules,
+            "pypdf",
+            SimpleNamespace(PdfReader=lambda path: SimpleNamespace(pages=[page, page])),
+        )
+        scanner = MultimodalScanner(Scanner())
+        assert scanner.scan_pdf(pdf).extracted_text == "text\ntext"
+        monkeypatch.setattr("raucle.multimodal._MAX_PDF_TEXT_CHARS", 8)
+        with pytest.raises(ValueError, match="extracted text exceeds character cap"):
+            scanner.scan_pdf(pdf)
