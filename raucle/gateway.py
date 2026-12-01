@@ -825,9 +825,7 @@ class GatewayUser:
     # TOTP MFA fields
     totp_secret: str = ""  # base32 secret, empty = MFA not set up
     mfa_enabled: bool = False  # True after user verifies first TOTP code
-    # X3: bound OIDC subject (empty = the user authenticates by key only).
-    # Bound on the first successful OIDC login that maps claims onto this
-    # record; it lives in the persisted store, never in any config file.
+    # Administrators bind an OIDC issuer and subject in the persisted user store.
     oidc_sub: str = ""
     oidc_issuer: str = ""
 

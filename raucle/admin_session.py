@@ -119,7 +119,7 @@ class AdminSessionManager:
         if user.requires_mfa():
             if not x_totp or not x_totp.strip():
                 raise SessionAuthError(
-                    "MFA required: provide X-TOTP header with 6-digit code",
+                    "MFA required: enter your six-digit gateway code",
                     status=401,
                 )
             self._record_mfa_attempt(user.user_id)
