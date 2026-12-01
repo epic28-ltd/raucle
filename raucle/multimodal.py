@@ -46,7 +46,6 @@ from __future__ import annotations
 
 import logging
 import unicodedata
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -622,9 +621,8 @@ class MultimodalScanner:
     def scan_pdf(self, path: str | Path) -> MultimodalScanResult:
         """Scan a PDF: extract text from every page, then scan combined text.
 
-        Requires the ``[multimodal]`` extra (``pypdf``). The character budget
-        applies to every supported version. Versions exposing scoped parser
-        configuration also enforce a decoded-stream budget during extraction.
+        Requires the ``[multimodal]`` extra with scoped pypdf parser limits.
+        Both the extracted text and the decoded streams have a budget.
         """
         result = MultimodalScanResult()
         try:
@@ -642,17 +640,19 @@ class MultimodalScanner:
                 f"refusing to scan PDF: {path.stat().st_size} bytes exceeds "
                 f"{_MAX_MEDIA_BYTES}-byte cap"
             )
-        parser_limits: Any = nullcontext()
-        if hasattr(pypdf, "apply_configuration"):
-            current = pypdf.get_configuration()
-            bounds = {
-                name: min(getattr(current, name) or _MAX_PDF_STREAM_BYTES, _MAX_PDF_STREAM_BYTES)
-                for name in _PDF_STREAM_LIMIT_FIELDS
-                if hasattr(current, name)
-            }
-            parser_limits = pypdf.apply_configuration(**bounds)
+        get_configuration = getattr(pypdf, "get_configuration", None)
+        apply_configuration = getattr(pypdf, "apply_configuration", None)
+        current = get_configuration() if callable(get_configuration) else None
+        if not callable(apply_configuration) or any(
+            not hasattr(current, name) for name in _PDF_STREAM_LIMIT_FIELDS
+        ):
+            raise ValueError("refusing to scan PDF: pypdf 6.21.4 or newer is required")
+        bounds = {
+            name: min(getattr(current, name) or _MAX_PDF_STREAM_BYTES, _MAX_PDF_STREAM_BYTES)
+            for name in _PDF_STREAM_LIMIT_FIELDS
+        }
         try:
-            with parser_limits:
+            with apply_configuration(**bounds):
                 pages = pypdf.PdfReader(str(path)).pages
                 page_count = len(pages)
                 if page_count > _MAX_PDF_PAGES:

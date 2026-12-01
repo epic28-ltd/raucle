@@ -110,7 +110,7 @@ google-adk = ["google-adk>=1.39,<3", "cryptography>=42.0"]
 multimodal = [
     "Pillow>=10.0",       # image loading + EXIF
     "pytesseract>=0.3.10", # OCR (requires tesseract on PATH)
-    "pypdf>=4.0",         # PDF stream extraction
+    "pypdf>=6.21.4",         # PDF stream extraction
 ]
 proof = [
     "z3-solver>=4.12",    # SMT engine for formal-verification provers
