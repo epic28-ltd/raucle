@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import logging
 import unicodedata
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,17 @@ logger = logging.getLogger(__name__)
 _MAX_MEDIA_BYTES = 64 * 1024 * 1024  # 64 MiB on-disk file size
 _MAX_IMAGE_PIXELS = 64_000_000  # ~64 MP (width*height) before raster decode
 _MAX_PDF_PAGES = 5_000
+_MAX_PDF_TEXT_CHARS = 1_000_000
+_MAX_PDF_STREAM_BYTES = 8 * 1024 * 1024
+_PDF_STREAM_LIMIT_FIELDS = (
+    "array_based_stream_maximum_output_length",
+    "brotli_maximum_output_length",
+    "jbig2_maximum_output_length",
+    "lzw_maximum_output_length",
+    "run_length_maximum_output_length",
+    "stream_decoding_work_maximum_length",
+    "zlib_maximum_output_length",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -610,7 +622,9 @@ class MultimodalScanner:
     def scan_pdf(self, path: str | Path) -> MultimodalScanResult:
         """Scan a PDF: extract text from every page, then scan combined text.
 
-        Requires the ``[multimodal]`` extra (``pypdf``).
+        Requires the ``[multimodal]`` extra (``pypdf``). The character budget
+        applies to every supported version. Versions exposing scoped parser
+        configuration also enforce a decoded-stream budget during extraction.
         """
         result = MultimodalScanResult()
         try:
@@ -628,24 +642,37 @@ class MultimodalScanner:
                 f"refusing to scan PDF: {path.stat().st_size} bytes exceeds "
                 f"{_MAX_MEDIA_BYTES}-byte cap"
             )
-        reader = pypdf.PdfReader(str(path))
-        if len(reader.pages) > _MAX_PDF_PAGES:
-            raise ValueError(
-                f"refusing to scan PDF: {len(reader.pages)} pages exceeds {_MAX_PDF_PAGES}-page cap"
-            )
-        pages_text: list[str] = []
-        for page in reader.pages:
-            try:
-                pages_text.append(page.extract_text() or "")
-            except Exception as exc:
-                logger.debug("PDF page extraction failed: %s", exc)
+        parser_limits: Any = nullcontext()
+        if hasattr(pypdf, "apply_configuration"):
+            current = pypdf.get_configuration()
+            bounds = {
+                name: min(getattr(current, name) or _MAX_PDF_STREAM_BYTES, _MAX_PDF_STREAM_BYTES)
+                for name in _PDF_STREAM_LIMIT_FIELDS
+                if hasattr(current, name)
+            }
+            parser_limits = pypdf.apply_configuration(**bounds)
+        with parser_limits:
+            pages = pypdf.PdfReader(str(path)).pages
+            page_count = len(pages)
+            if page_count > _MAX_PDF_PAGES:
+                raise ValueError(
+                    f"refusing to scan PDF: {page_count} pages exceeds {_MAX_PDF_PAGES}-page cap"
+                )
+            pages_text: list[str] = []
+            remaining = _MAX_PDF_TEXT_CHARS
+            for page in pages:
+                text = page.extract_text() or ""
+                remaining -= len(text) + bool(pages_text)
+                if remaining < 0:
+                    raise ValueError("refusing to scan PDF: extracted text exceeds character cap")
+                pages_text.append(text)
 
         combined = "\n".join(pages_text).strip()
         if combined:
             result.findings.append(
                 MultimodalFinding(
                     kind="pdf_text",
-                    detail=f"Extracted {len(combined)} characters from {len(reader.pages)} page(s)",
+                    detail=f"Extracted {len(combined)} characters from {page_count} page(s)",
                     severity="LOW",
                 )
             )

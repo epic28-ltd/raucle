@@ -242,3 +242,25 @@ class TestPDFScanning:
         mm = MultimodalScanner(Scanner(mode="permissive"))
         result = mm.scan_pdf(pdf_path)
         assert isinstance(result, MultimodalScanResult)
+
+    def test_refuses_pdf_above_total_text_budget(self, tmp_path, monkeypatch):
+        pypdf = pytest.importorskip("pypdf")
+        writer = pypdf.PdfWriter()
+        writer.add_blank_page(width=72, height=72)
+        writer.add_blank_page(width=72, height=72)
+        pdf_path = tmp_path / "two-pages.pdf"
+        with pdf_path.open("wb") as stream:
+            writer.write(stream)
+        monkeypatch.setattr("raucle.multimodal._MAX_PDF_TEXT_CHARS", 8)
+        original_config = pypdf.get_configuration() if hasattr(pypdf, "get_configuration") else None
+
+        def extract_text(page):
+            if original_config is not None:
+                assert pypdf.get_configuration().zlib_maximum_output_length <= 8 * 1024 * 1024
+            return "text"
+
+        monkeypatch.setattr(pypdf.PageObject, "extract_text", extract_text)
+        with pytest.raises(ValueError, match="extracted text exceeds character cap"):
+            MultimodalScanner(Scanner()).scan_pdf(pdf_path)
+        if original_config is not None:
+            assert pypdf.get_configuration() is original_config
