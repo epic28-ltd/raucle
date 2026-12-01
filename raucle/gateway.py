@@ -1604,6 +1604,8 @@ class RaucleGateway:
                 None if self._policy_seal_mode_at_boot == "off" else self._registry_seal_checker
             )
         )
+        self._issuer_registry_lock = threading.Lock()
+        self._issuer_registry_heads: dict[str, tuple[int, str, bool]] = {}
         # Q17 gate hardening (phase-3 review close 2): identity-level
         # quarantine state bound from quarantined-trace refusals.
         # agent_id -> {"trace_ids": [trace_id, ...]}. Guarded by a lock:
@@ -3475,28 +3477,8 @@ class RaucleGateway:
         sizes, correct under revocation).
         """
         from raucle.capability import CapabilityGate, DelegationLedger
-        from raucle.trust_registry import TrustRegistry
 
-        issuers: dict[str, str] = {}
-        reg_path = self.config.registry_path
-        if reg_path:
-            try:
-                issuers = self._file_cache.get(
-                    reg_path,
-                    lambda data: TrustRegistry.from_jsonl(
-                        data.decode("utf-8")
-                    ).as_issuer_map(),  # revoked dropped
-                    key=f"{reg_path}|issuers",
-                )
-            except Exception as exc:  # missing registry file, etc.
-                logger.warning("trust registry unavailable for gate auth: %s", exc)
-        if not issuers:
-            # Fall back to the gateway's own issuer so a zero-registry
-            # deployment can still use token mode (the gateway is the
-            # only issuer in that topology). Documented in auth modes.
-            issuers = {self._issuer.key_id: self._issuer.public_key_pem}
-        # Rebuilt per call so registry revocations propagate immediately.
-        # as_issuer_map is a fold over the registry - cheap at realistic sizes.
+        issuers = self._load_caller_issuers()
         delegations = self.config.delegations_file
         resolver = None
         if delegations and Path(delegations).exists():
@@ -3510,6 +3492,42 @@ class RaucleGateway:
             parent_resolver=resolver,
             revoked_token_ids=self._load_revoked_ids(),
         )
+
+    def _load_caller_issuers(self) -> dict[str, str]:
+        """Load the configured issuer snapshot without falling back on invalid data."""
+        from raucle import policy_seal
+        from raucle.errors import PolicySealRefused
+        from raucle.trust_registry import RegistryIntegrityError, TrustRegistry
+
+        path = self.config.registry_path
+        local = {self._issuer.key_id: self._issuer.public_key_pem}
+        if not path:
+            return local
+
+        with self._issuer_registry_lock:
+            previous = self._issuer_registry_heads.get(path)
+            mode = self._policy_seal_mode_at_boot
+            try:
+                data = Path(path).read_bytes()
+            except FileNotFoundError:
+                if previous is not None or mode == "required":
+                    raise RegistryIntegrityError("configured issuer registry is missing") from None
+                return local
+
+            sealed = False
+            if mode != "off":
+                seal = policy_seal.verify_bytes(path, data, self._policy_seal_keys)
+                sealed = seal.state == "verified"
+                must_be_sealed = mode == "required" or (previous is not None and previous[2])
+                if seal.state == "refused" or (must_be_sealed and not sealed):
+                    raise PolicySealRefused("issuer registry requires a valid operator seal")
+
+            registry = TrustRegistry.from_jsonl(data.decode("utf-8"))
+            if previous is not None and not registry.contains_head(previous[0], previous[1]):
+                raise RegistryIntegrityError("issuer registry does not extend the observed history")
+            head = registry.head()
+            self._issuer_registry_heads[path] = (head["index"], head["hash"], sealed)
+            return registry.as_issuer_map()
 
     # -- Admission policy hooks (P1.4c) -------------------------------------
 

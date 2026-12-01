@@ -643,10 +643,7 @@ class TestGatewayIssuerMapConstructionSite:
         )
 
     def test_tampered_registry_never_reaches_the_issuer_map(self, tmp_path):
-        """A registry whose register entry carries ATTACKER key material (the
-        entry hash left stale by the swap) is refused at the constructor: the
-        caller gate falls back to the gateway's own issuer and the attacker's
-        token does not verify."""
+        """Refuse corrupt registry data before constructing a gate."""
         from raucle.capability import CapabilityIssuer
         from raucle.gateway import RaucleGateway
 
@@ -661,15 +658,8 @@ class TestGatewayIssuerMapConstructionSite:
         _write_entries(path, entries)  # NO rechain: the hash is left stale
 
         config = self._config(tmp_path, registry_path=path)
-        gate = RaucleGateway(config)._ensure_caller_gate()
-
-        attacker_token = attacker.mint(
-            agent_id="agent:evil.bot", tool="transfer_funds", constraints={}
-        )
-        decision = gate.check(
-            attacker_token, tool="transfer_funds", args={}, agent_id="agent:evil.bot"
-        )
-        assert not decision.allowed
+        with pytest.raises(RegistryIntegrityError, match="hash mismatch"):
+            RaucleGateway(config)._ensure_caller_gate()
 
     def test_honest_registry_still_supplies_the_issuer_map(self, tmp_path):
         """The clean path keeps working end to end: a published org's token

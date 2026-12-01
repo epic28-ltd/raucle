@@ -563,6 +563,10 @@ class TrustRegistry:
             "ts": last.get("ts", 0),
         }
 
+    def contains_head(self, index: int, digest: str) -> bool:
+        """Return whether this validated log retains a previously observed head."""
+        return 0 <= index < len(self._entries) and self._entries[index]["hash"] == digest
+
     # -- integrity -----------------------------------------------------------
 
     def _verify_chain_entries(self) -> None:
