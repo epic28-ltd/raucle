@@ -16,6 +16,7 @@ Today, raucle ships **counterfactual replay** — and that question gets a one-c
 
 ```bash
 $ raucle provenance replay audit/chain.jsonl \
+    --pubkeys receipt-signer.pem \
     --input-store audit/inputs.jsonl \
     --mode strict
 
@@ -61,7 +62,7 @@ The v0.5.0 receipt format records `input_hash`, not the prompt itself. That keep
 ## How it works in code
 
 ```python
-from raucle import AgentIdentity, ProvenanceLogger, Scanner
+from raucle import AgentIdentity, ProvenanceLogger, ProvenanceVerifier, Scanner
 from raucle.replay import InputStore
 
 identity = AgentIdentity.generate(agent_id="agent:customer-support")
@@ -89,7 +90,8 @@ from raucle.replay import InputStore, Replayer
 
 with InputStore.open("audit/inputs.jsonl") as inputs:
     counterfactual = Scanner(mode="strict")
-    replayer = Replayer(counterfactual, inputs)
+    verifier = ProvenanceVerifier({identity.key_id: identity.public_key_pem()})
+    replayer = Replayer(counterfactual, inputs, verifier=verifier)
     result = replayer.replay_chain("audit/chain.jsonl")
 
 print(f"Newly blocked: {len(result.newly_blocked)}")
@@ -122,7 +124,7 @@ I'll resist the temptation to list every flag. Three shapes cover 90% of what te
 **Tighten a threshold across last week's traffic.** "We are considering moving from `standard` to `strict`. Will this break anything?"
 
 ```bash
-raucle provenance replay last-week.jsonl --input-store inputs.jsonl --mode strict
+raucle provenance replay last-week.jsonl --pubkeys receipt-signer.pem --input-store inputs.jsonl --mode strict
 ```
 
 If `newly_allowed` is non-empty you have a false-positive problem; if it is empty and `newly_blocked` is non-zero you have a tightening that catches more without breaking anything you cared about.
@@ -131,6 +133,7 @@ If `newly_allowed` is non-empty you have a false-positive problem; if it is empt
 
 ```bash
 raucle provenance replay last-month.jsonl \
+    --pubkeys receipt-signer.pem \
     --input-store inputs.jsonl \
     --rules-dir new-rag-rules/ \
     --mode standard

@@ -1075,6 +1075,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     prov_replay.add_argument("chain", help="Path to the provenance chain JSONL")
     prov_replay.add_argument(
+        "--pubkeys", nargs="+", required=True, help="Trusted receipt signer PEM or statement files"
+    )
+    prov_replay.add_argument(
+        "--pq-pubkeys", nargs="+", default=None, help="Trusted ML-DSA-65 signer PEM files"
+    )
+    prov_replay.add_argument(
         "--input-store",
         required=True,
         help="Path to the input-store JSONL produced alongside the chain",
@@ -3257,17 +3263,22 @@ def _print_provenance_report(report: Any) -> None:
     _print_report_errors(report)
 
 
+def _load_provenance_pq_keys(sources: list[str] | None) -> dict[str, bytes | str]:
+    from raucle.pq import pq_key_id_from_public_key, pq_public_key_from_pem
+
+    keys: dict[str, bytes | str] = {}
+    for source in sources or []:
+        pem = validate_path(source).read_text(encoding="ascii")
+        keys[pq_key_id_from_public_key(pq_public_key_from_pem(pem))] = pem
+    return keys
+
+
 def _cmd_provenance_verify(args: argparse.Namespace) -> int:
     from raucle.provenance import ProvenanceVerifier
 
     public_keys, capabilities = _load_provenance_pubkeys(args.pubkeys)
 
-    pq_public_keys = {}
-    for pem_path in getattr(args, "pq_pubkeys", None) or []:
-        from raucle.pq import pq_key_id_from_public_key, pq_public_key_from_pem
-
-        key = pq_public_key_from_pem(Path(pem_path).read_text(encoding="ascii"))
-        pq_public_keys[pq_key_id_from_public_key(key)] = Path(pem_path).read_text(encoding="ascii")
+    pq_public_keys = _load_provenance_pq_keys(getattr(args, "pq_pubkeys", None))
 
     # Versioned machine output (--json): a self-contained contract with the
     # stable exit-code table. The legacy path below is byte-identical to
@@ -3432,6 +3443,7 @@ def _cmd_provenance_migrate_envelope(args: argparse.Namespace) -> int:
 
 
 def _cmd_provenance_replay(args: argparse.Namespace) -> int:
+    from raucle.provenance import ProvenanceVerifier
     from raucle.replay import InputStore, Replayer
     from raucle.scanner import Scanner
 
@@ -3445,13 +3457,21 @@ def _cmd_provenance_replay(args: argparse.Namespace) -> int:
         print(f"Error: chain {args.chain} does not exist", file=sys.stderr)
         return 1
 
-    with InputStore.open(store_path) as store:
-        scanner = Scanner(mode=args.mode, rules_dir=args.rules_dir)
-        policy_label_parts = [f"mode={args.mode}"]
-        if args.rules_dir:
-            policy_label_parts.append(f"rules_dir={args.rules_dir}")
-        replayer = Replayer(scanner, store, policy_label=" + ".join(policy_label_parts))
-        result = replayer.replay_chain(chain_path)
+    try:
+        public_keys, _ = _load_provenance_pubkeys(args.pubkeys)
+        verifier = ProvenanceVerifier(
+            public_keys, pq_public_keys=_load_provenance_pq_keys(args.pq_pubkeys)
+        )
+        with InputStore.open(store_path) as store:
+            scanner = Scanner(mode=args.mode, rules_dir=args.rules_dir)
+            policy_label = f"mode={args.mode}"
+            if args.rules_dir:
+                policy_label += f" + rules_dir={args.rules_dir}"
+            replayer = Replayer(scanner, store, verifier=verifier, policy_label=policy_label)
+            result = replayer.replay_chain(chain_path)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"Error during replay: {exc}", file=sys.stderr)
+        return 1
 
     if args.format == "json":
         out = result.to_dict()
