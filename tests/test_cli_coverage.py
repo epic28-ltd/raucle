@@ -1858,6 +1858,19 @@ def test_scan_pdf_json_happy(tmp_path, capsys):
     assert json.loads(out)["combined_verdict"] == "CLEAN"
 
 
+def test_scan_pdf_refusal_prints_error_without_a_verdict(tmp_path, capsys, monkeypatch):
+    from raucle.multimodal import MultimodalScanner
+
+    def refuse_scan(self, path):
+        raise ValueError("refusing to scan PDF: extracted text exceeds character cap")
+
+    monkeypatch.setattr(MultimodalScanner, "scan_pdf", refuse_scan)
+    code, out, err = run(capsys, "scan-pdf", str(tmp_path / "document.pdf"), "--format", "json")
+    assert code == 1
+    assert not out
+    assert "extracted text exceeds character cap" in err
+
+
 def test_feed_list_after_merge(tmp_path, capsys):
     from raucle.feed import FeedStore, IOCSigner
 

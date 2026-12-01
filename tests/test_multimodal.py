@@ -289,10 +289,13 @@ class TestPDFExtractionControl:
             finally:
                 current = initial
 
+        class ParserError(Exception):
+            pass
+
         def extract_text():
             assert current.zlib_maximum_output_length == 8 * 1024 * 1024
             assert current.lzw_maximum_output_length == 1024
-            raise ValueError("page text unavailable")
+            raise ParserError("page text unavailable")
 
         page = SimpleNamespace(extract_text=extract_text)
         monkeypatch.setitem(
@@ -302,9 +305,10 @@ class TestPDFExtractionControl:
                 PdfReader=lambda path: SimpleNamespace(pages=[page]),
                 get_configuration=lambda: current,
                 apply_configuration=apply_configuration,
+                errors=SimpleNamespace(PyPdfError=ParserError),
             ),
         )
-        with pytest.raises(ValueError, match="page text unavailable"):
+        with pytest.raises(ValueError, match="complete text extraction failed"):
             MultimodalScanner(Scanner()).scan_pdf(pdf)
         assert current is initial
 
@@ -318,7 +322,10 @@ class TestPDFExtractionControl:
         monkeypatch.setitem(
             sys.modules,
             "pypdf",
-            SimpleNamespace(PdfReader=lambda path: SimpleNamespace(pages=[page, page])),
+            SimpleNamespace(
+                PdfReader=lambda path: SimpleNamespace(pages=[page, page]),
+                errors=SimpleNamespace(PyPdfError=RuntimeError),
+            ),
         )
         scanner = MultimodalScanner(Scanner())
         assert scanner.scan_pdf(pdf).extracted_text == "text\ntext"

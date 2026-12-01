@@ -651,21 +651,27 @@ class MultimodalScanner:
                 if hasattr(current, name)
             }
             parser_limits = pypdf.apply_configuration(**bounds)
-        with parser_limits:
-            pages = pypdf.PdfReader(str(path)).pages
-            page_count = len(pages)
-            if page_count > _MAX_PDF_PAGES:
-                raise ValueError(
-                    f"refusing to scan PDF: {page_count} pages exceeds {_MAX_PDF_PAGES}-page cap"
-                )
-            pages_text: list[str] = []
-            remaining = _MAX_PDF_TEXT_CHARS
-            for page in pages:
-                text = page.extract_text() or ""
-                remaining -= len(text) + bool(pages_text)
-                if remaining < 0:
-                    raise ValueError("refusing to scan PDF: extracted text exceeds character cap")
-                pages_text.append(text)
+        try:
+            with parser_limits:
+                pages = pypdf.PdfReader(str(path)).pages
+                page_count = len(pages)
+                if page_count > _MAX_PDF_PAGES:
+                    raise ValueError(
+                        f"refusing to scan PDF: {page_count} pages exceeds "
+                        f"{_MAX_PDF_PAGES}-page cap"
+                    )
+                pages_text: list[str] = []
+                remaining = _MAX_PDF_TEXT_CHARS
+                for page in pages:
+                    text = page.extract_text() or ""
+                    remaining -= len(text) + bool(pages_text)
+                    if remaining < 0:
+                        raise ValueError(
+                            "refusing to scan PDF: extracted text exceeds character cap"
+                        )
+                    pages_text.append(text)
+        except pypdf.errors.PyPdfError as exc:
+            raise ValueError("refusing to scan PDF: complete text extraction failed") from exc
 
         combined = "\n".join(pages_text).strip()
         if combined:
