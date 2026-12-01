@@ -242,3 +242,93 @@ class TestPDFScanning:
         mm = MultimodalScanner(Scanner(mode="permissive"))
         result = mm.scan_pdf(pdf_path)
         assert isinstance(result, MultimodalScanResult)
+
+    def test_refuses_pdf_above_total_text_budget(self, tmp_path, monkeypatch):
+        pypdf = pytest.importorskip("pypdf")
+        writer = pypdf.PdfWriter()
+        writer.add_blank_page(width=72, height=72)
+        writer.add_blank_page(width=72, height=72)
+        pdf_path = tmp_path / "two-pages.pdf"
+        with pdf_path.open("wb") as stream:
+            writer.write(stream)
+        monkeypatch.setattr("raucle.multimodal._MAX_PDF_TEXT_CHARS", 8)
+        original_config = pypdf.get_configuration() if hasattr(pypdf, "get_configuration") else None
+
+        def extract_text(page):
+            if original_config is not None:
+                assert pypdf.get_configuration().zlib_maximum_output_length <= 8 * 1024 * 1024
+            return "text"
+
+        monkeypatch.setattr(pypdf.PageObject, "extract_text", extract_text)
+        with pytest.raises(ValueError, match="extracted text exceeds character cap"):
+            MultimodalScanner(Scanner()).scan_pdf(pdf_path)
+        if original_config is not None:
+            assert pypdf.get_configuration() is original_config
+
+
+class TestPDFExtractionControl:
+    def test_scoped_limits_and_page_failure(self, tmp_path, monkeypatch):
+        import sys
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+
+        pdf = tmp_path / "document.pdf"
+        pdf.write_bytes(b"fixture")
+        initial = SimpleNamespace(
+            zlib_maximum_output_length=32 * 1024 * 1024,
+            lzw_maximum_output_length=1024,
+        )
+        current = initial
+
+        @contextmanager
+        def apply_configuration(**bounds):
+            nonlocal current
+            current = SimpleNamespace(**bounds)
+            try:
+                yield current
+            finally:
+                current = initial
+
+        class ParserError(Exception):
+            pass
+
+        def extract_text():
+            assert current.zlib_maximum_output_length == 8 * 1024 * 1024
+            assert current.lzw_maximum_output_length == 1024
+            raise ParserError("page text unavailable")
+
+        page = SimpleNamespace(extract_text=extract_text)
+        monkeypatch.setitem(
+            sys.modules,
+            "pypdf",
+            SimpleNamespace(
+                PdfReader=lambda path: SimpleNamespace(pages=[page]),
+                get_configuration=lambda: current,
+                apply_configuration=apply_configuration,
+                errors=SimpleNamespace(PyPdfError=ParserError),
+            ),
+        )
+        with pytest.raises(ValueError, match="complete text extraction failed"):
+            MultimodalScanner(Scanner()).scan_pdf(pdf)
+        assert current is initial
+
+    def test_legacy_parser_honours_accumulated_text_budget(self, tmp_path, monkeypatch):
+        import sys
+        from types import SimpleNamespace
+
+        pdf = tmp_path / "document.pdf"
+        pdf.write_bytes(b"fixture")
+        page = SimpleNamespace(extract_text=lambda: "text")
+        monkeypatch.setitem(
+            sys.modules,
+            "pypdf",
+            SimpleNamespace(
+                PdfReader=lambda path: SimpleNamespace(pages=[page, page]),
+                errors=SimpleNamespace(PyPdfError=RuntimeError),
+            ),
+        )
+        scanner = MultimodalScanner(Scanner())
+        assert scanner.scan_pdf(pdf).extracted_text == "text\ntext"
+        monkeypatch.setattr("raucle.multimodal._MAX_PDF_TEXT_CHARS", 8)
+        with pytest.raises(ValueError, match="extracted text exceeds character cap"):
+            scanner.scan_pdf(pdf)
