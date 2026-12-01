@@ -2694,6 +2694,10 @@ def _register_siem_routes(
         return {"status": "ok"}
 
 
+_OIDC_DISABLED = "OIDC federation is not enabled on this gateway"
+_USER_NOT_FOUND = "user not found"
+
+
 class _OIDCBindingRequest(BaseModel):
     subject: str = Field(min_length=1, max_length=255, pattern=r"^\S+$")
 
@@ -2745,7 +2749,16 @@ def _register_user_routes(
     ) -> dict[str, Any]:
         return _create_user_response(users, check_auth(authorization, x_totp), check_access, req)
 
-    @app.put("/api/users/{user_id}/oidc-subject")
+    @app.put(
+        "/api/users/{user_id}/oidc-subject",
+        responses={
+            401: {"description": "Authentication or gateway MFA required"},
+            403: {"description": "Administrator access required"},
+            404: {"description": "Active user not found"},
+            409: {"description": "OIDC identity conflicts with an existing binding"},
+            503: {"description": "OIDC federation disabled"},
+        },
+    )
     def bind_oidc_subject(
         user_id: str,
         req: _OIDCBindingRequest,
@@ -2754,10 +2767,10 @@ def _register_user_routes(
     ) -> dict[str, str]:
         check_access(check_auth(authorization, x_totp), "users")
         if oidc_federation is None:
-            raise HTTPException(503, "OIDC federation is not enabled on this gateway")
+            raise HTTPException(503, _OIDC_DISABLED)
         target = users.resolve(user_id)
         if target is None or target.user_id != user_id or target.is_expired():
-            raise HTTPException(404, "user not found")
+            raise HTTPException(404, _USER_NOT_FOUND)
         try:
             users.bind_oidc_subject(target, oidc_federation.config.issuer_url, req.subject)
         except ValueError as exc:
@@ -2781,7 +2794,7 @@ def _register_user_routes(
         check_access(user, "users")
         if users.remove_user(api_key):
             return {"status": "ok"}
-        raise HTTPException(404, "user not found")
+        raise HTTPException(404, _USER_NOT_FOUND)
 
     @app.post(
         "/api/users/{api_key}/mfa/setup",
@@ -2852,7 +2865,7 @@ def _register_user_routes(
         check_access(user, "users")
         if users.disable_mfa(api_key):
             return {"status": "ok", "mfa_enabled": False}
-        raise HTTPException(404, "user not found")
+        raise HTTPException(404, _USER_NOT_FOUND)
 
 
 def _create_user_response(
@@ -2954,7 +2967,7 @@ def _oidc_login_response(
 ) -> dict[str, Any]:
     """Build the provider authorization URL and park the single-use PKCE state."""
     if oidc_federation is None:
-        raise HTTPException(503, "OIDC federation is not enabled on this gateway")
+        raise HTTPException(503, _OIDC_DISABLED)
     from raucle import admin_oidc
 
     state = "oidc_" + _hashlib.sha256(secrets.token_bytes(32)).hexdigest()[:32]
@@ -2991,7 +3004,7 @@ def _oidc_callback_response(
 ) -> dict[str, Any]:
     """Code+verifier exchange, subject mapping, receipted session open."""
     if oidc_federation is None:
-        raise HTTPException(503, "OIDC federation is not enabled on this gateway")
+        raise HTTPException(503, _OIDC_DISABLED)
     if req.error:
         raise HTTPException(401, f"provider refused the login: {req.error}")
     from raucle import admin_oidc
