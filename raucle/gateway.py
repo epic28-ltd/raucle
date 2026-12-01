@@ -3522,6 +3522,9 @@ class RaucleGateway:
                 if seal.state == "refused" or (must_be_sealed and not sealed):
                     raise PolicySealRefused("issuer registry requires a valid operator seal")
 
+            if not data.strip():
+                raise RegistryIntegrityError("issuer registry has not been initialized")
+
             registry = TrustRegistry.from_jsonl(data.decode("utf-8"))
             if previous is not None and not registry.contains_head(previous[0], previous[1]):
                 raise RegistryIntegrityError("issuer registry does not extend the observed history")

@@ -261,6 +261,17 @@ class TestIssuerRegistryTrust:
         with pytest.raises(PolicySealRefused, match="valid operator seal"):
             gateway._load_caller_issuers()
 
+    def test_uninitialized_snapshot_does_not_pin_a_synthetic_history(self, base_config, tmp_path):
+        from raucle.trust_registry import RegistryIntegrityError
+
+        path = tmp_path / "registry.jsonl"
+        path.touch()
+        gateway = RaucleGateway(base_config)
+        with pytest.raises(RegistryIntegrityError, match="registry has not been initialized"):
+            gateway._load_caller_issuers()
+        issuer, _, _ = _registry_and_token(tmp_path)
+        assert issuer.key_id in gateway._load_caller_issuers()
+
     def test_issuer_history_keeps_revocation_and_refuses_disappearance(self, base_config, tmp_path):
         from raucle.trust_registry import RegistryIntegrityError
 
