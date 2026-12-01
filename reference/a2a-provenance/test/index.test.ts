@@ -62,6 +62,18 @@ test("emit + attach + verify a valid hand-off", async () => {
   assert.equal(res.skill, "transfer");
 });
 
+test("accepts explicit empty skill input", async () => {
+  const { issuerPriv, callerCard, calleeCard } = await setup();
+  const receipt = await emitHandoff({
+    issuer: issuerPriv, skill: "balance", targetUrl: calleeCard.url,
+    input: {}, parents: ["x".repeat(64)],
+  });
+  for (const input of [null, {}]) {
+    const result = await verifyHandoff(receipt.jws, callerCard, calleeCard, input);
+    assert.equal(result.ok, true, result.reason);
+  }
+});
+
 test("rejects a hand-off for a skill the callee does not advertise", async () => {
   const { issuerPriv, callerCard, calleeCard } = await setup();
   const receipt = await emitHandoff({
