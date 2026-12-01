@@ -22,11 +22,11 @@ const receipt = await emitHandoff({ issuer, skill: "transfer", targetUrl: B.url,
 const message = attachToMessage(a2aMessage, receipt);
 
 // B (or any third party, offline) verifies it against A's published key:
-const { ok, skill, reason } = await verifyHandoff(receiptJws, callerCard, calleeCard);
+const { ok, skill, reason } = await verifyHandoff(receiptJws, callerCard, calleeCard, actualSkillInput);
 ```
 
 `verifyHandoff` checks: the receipt's signature against the caller's
-pinned key, `operation == agent_handoff`, the target matches this agent,
+pinned key, `operation == agent_handoff`, the target matches this agent, the signed input hash binds the actual skill input,
 the skill is one this agent advertises, and — if the callee binds the
 skill to a proven capability hash — that the receipt cites it. 6 tests
 cover the happy path + forged-key / wrong-target / unadvertised-skill /

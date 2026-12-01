@@ -122,7 +122,7 @@ export async function emitHandoff(opts: HandoffInput): Promise<Receipt> {
 export function attachToMessage<M extends Record<string, unknown>>(message: M, receipt: Receipt): M {
   const exts = new Set([...(((message.extensions as string[]) ?? [])), RAUCLE_A2A_EXTENSION_URI]);
   // Spreading undefined is a no-op; no `?? {}` fallback needed.
-  const metadata = { ...message.metadata };
+  const metadata = { ...(message.metadata as Record<string, unknown> | undefined) };
   metadata[RAUCLE_A2A_EXTENSION_URI] = { receipt: receipt.jws };
   return { ...message, extensions: [...exts], metadata };
 }
@@ -154,11 +154,13 @@ function importPub(b64: string): Promise<webcrypto.CryptoKey> {
  * @param receiptJws  the receipt extracted from the inbound Message
  * @param callerCard  the calling agent's Agent Card (carries the issuer key)
  * @param calleeCard  this agent's Agent Card (target URL + advertised skills)
+ * @param expectedInput  the actual skill input, or null when the call has no input
  */
 export async function verifyHandoff(
   receiptJws: string,
   callerCard: AgentCardLike,
   calleeCard: AgentCardLike,
+  expectedInput: unknown,
 ): Promise<VerifyResult> {
   const meta = callerCard.metadata?.[RAUCLE_A2A_EXTENSION_URI] as RaucleCardMetadata | undefined;
   if (!meta?.issuer?.public_key) {
@@ -188,6 +190,13 @@ export async function verifyHandoff(
   const requiredCap = calleeMeta?.skill_capabilities?.[skill];
   if (requiredCap && (p as Record<string, unknown>).x_capability_proof_hash !== requiredCap) {
     return { ok: false, reason: `skill '${skill}' requires capability ${requiredCap}; receipt does not cite it` };
+  }
+  if (expectedInput === undefined) {
+    return { ok: false, reason: "actual skill input is required" };
+  }
+  const inputHash = await sha256Hex(canonicalString(expectedInput ?? {}));
+  if (p.input_hash !== inputHash) {
+    return { ok: false, reason: "receipt input_hash does not bind the actual skill input" };
   }
   return { ok: true, skill, receipt };
 }
