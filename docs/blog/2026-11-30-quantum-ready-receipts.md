@@ -1,9 +1,8 @@
 # When the classical layer falls: receipts that survive a quantum break
 
-*Draft for Craig's review (agent-authored, 30 November 2026). Not published
-anywhere yet; Craig approves and posts.*
+*Published on raucle.com, 1 December 2026*
 
-Every receipt in a raucle audit chain is signed with Ed25519. The signature
+Every receipt in a Raucle Agent Trust audit chain is signed with Ed25519. The signature
 is what makes the records evidence instead of log lines: an auditor, a
 regulator or the other party in a dispute takes the chain file and a public
 key and verifies years of agent activity offline, allowed and denied calls
