@@ -156,6 +156,19 @@ class TestGatewayStats:
         stats.record("transfer", "escalate", 75)
         assert stats.escalated == 1
 
+    def test_untracked_tools_still_count_in_totals(self, monkeypatch):
+        monkeypatch.setattr("raucle.gateway._MAX_TRACKED_STATS_TOOLS", 1)
+        stats = GatewayStats()
+        stats.record("tool" * 100, "deny", 30)
+        stats.record("lookup", "allow", 10)
+        stats.record("transfer", "escalate", 20)
+        stats.record("lookup", "allow", 40)
+        summary = stats.summary()
+        assert summary["tools"] == {"lookup": {"allow": 2}}
+        assert summary["total_requests"] == 4
+        assert (summary["allowed"], summary["denied"], summary["escalated"]) == (2, 1, 1)
+        assert summary["avg_latency_us"] == 25
+
     def test_summary(self):
         stats = GatewayStats()
         stats.record("lookup", "allow", 100)

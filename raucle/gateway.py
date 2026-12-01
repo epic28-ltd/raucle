@@ -582,9 +582,13 @@ class GatewayConfig:
 # ---------------------------------------------------------------------------
 
 
+_MAX_TRACKED_STATS_TOOLS = 1024
+_MAX_STATS_TOOL_NAME_CHARS = 256
+
+
 @dataclass
 class GatewayStats:
-    """Live gateway statistics for the admin dashboard."""
+    """Live gateway statistics with bounded per-tool detail and full totals."""
 
     start_time: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     total_requests: int = 0
@@ -594,37 +598,46 @@ class GatewayStats:
     by_tool: dict[str, dict[str, int]] = field(default_factory=dict)
     latency_us_total: int = 0
     latency_us_count: int = 0
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
 
     def record(self, tool: str, decision: str, latency_us: int) -> None:
-        self.total_requests += 1
-        if decision == "allow":
-            self.allowed += 1
-            self.by_tool.setdefault(tool, {})
-            self.by_tool[tool]["allow"] = self.by_tool[tool].get("allow", 0) + 1
-        elif decision == "deny":
-            self.denied += 1
-            self.by_tool.setdefault(tool, {})
-            self.by_tool[tool]["deny"] = self.by_tool[tool].get("deny", 0) + 1
-        else:
-            self.escalated += 1
-            self.by_tool.setdefault(tool, {})
-            self.by_tool[tool][decision] = self.by_tool[tool].get(decision, 0) + 1
-        self.latency_us_total += latency_us
-        self.latency_us_count += 1
+        with self._lock:
+            self.total_requests += 1
+            if decision == "allow":
+                self.allowed += 1
+            elif decision == "deny":
+                self.denied += 1
+            else:
+                self.escalated += 1
+            self.latency_us_total += latency_us
+            self.latency_us_count += 1
+
+            counts = self.by_tool.get(tool)
+            if counts is None:
+                if (
+                    len(tool) > _MAX_STATS_TOOL_NAME_CHARS
+                    or len(self.by_tool) >= _MAX_TRACKED_STATS_TOOLS
+                ):
+                    return
+                counts = self.by_tool[tool] = {}
+            counts[decision] = counts.get(decision, 0) + 1
 
     def summary(self) -> dict[str, Any]:
-        avg_latency = (
-            self.latency_us_total / self.latency_us_count if self.latency_us_count > 0 else 0
-        )
-        return {
-            "uptime_since": self.start_time,
-            "total_requests": self.total_requests,
-            "allowed": self.allowed,
-            "denied": self.denied,
-            "escalated": self.escalated,
-            "avg_latency_us": round(avg_latency, 1),
-            "tools": dict(self.by_tool),
-        }
+        with self._lock:
+            avg_latency = (
+                self.latency_us_total / self.latency_us_count if self.latency_us_count > 0 else 0
+            )
+            return {
+                "uptime_since": self.start_time,
+                "total_requests": self.total_requests,
+                "allowed": self.allowed,
+                "denied": self.denied,
+                "escalated": self.escalated,
+                "avg_latency_us": round(avg_latency, 1),
+                "tools": {tool: counts.copy() for tool, counts in self.by_tool.items()},
+            }
 
 
 # ---------------------------------------------------------------------------
