@@ -191,6 +191,13 @@ Fail-closed details:
   tokens are denied; the issuer list is the trust registry's active keys,
   rebuilt per call, so a registry revocation propagates to gate auth
   within one request.
+- With `RAUCLE_POLICY_SEALING=required`, token mode verifies a configured
+  issuer registry using the operator public key and an adjacent seal before
+  trusting its keys. Initialize it with `raucle registry init`, then
+  reseal the registry after issuer changes. For token mode
+  using only the gateway's local issuer, set `RAUCLE_REGISTRY_PATH` to an empty
+  value. The gateway rejects a registry that disappears or rewrites history it
+  already observed. Protect the registry and freshness anchor across restarts.
 - An authenticated request the gate denies returns a DENY decision with the
   reason, receipted. An unauthenticated request is refused pre-gate, before
   any gate decision, and earns no receipt: the refusal answers with

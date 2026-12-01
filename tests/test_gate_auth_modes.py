@@ -121,29 +121,30 @@ class TestAuthApikeyMode:
         assert resp.json()["decision"] == "deny"
 
 
-class TestAuthTokenMode:
-    def _registry_and_token(self, tmp_path, agent_id="agent:svc", tool="lookup_balance"):
-        """Issue a token whose issuer is registered in the trust registry."""
-        issuer = CapabilityIssuer.generate(issuer="test-issuer")
-        token = issuer.mint(
-            agent_id=agent_id,
-            tool=tool,
-            constraints={"allowed_values": {"account": ["ACC-001"]}},
-            ttl_seconds=300,
-        )
-        reg = TrustRegistry(path=tmp_path / "registry.jsonl")
-        reg.publish(
-            issuer.public_key_pem.decode()
-            if isinstance(issuer.public_key_pem, bytes)
-            else issuer.public_key_pem,
-            issuer="test-issuer",
-        )
-        return issuer, token, reg
+def _registry_and_token(tmp_path, agent_id="agent:svc", tool="lookup_balance"):
+    """Issue a token whose issuer is registered in the trust registry."""
+    issuer = CapabilityIssuer.generate(issuer="test-issuer")
+    token = issuer.mint(
+        agent_id=agent_id,
+        tool=tool,
+        constraints={"allowed_values": {"account": ["ACC-001"]}},
+        ttl_seconds=300,
+    )
+    reg = TrustRegistry(path=tmp_path / "registry.jsonl")
+    reg.publish(
+        issuer.public_key_pem.decode()
+        if isinstance(issuer.public_key_pem, bytes)
+        else issuer.public_key_pem,
+        issuer="test-issuer",
+    )
+    return issuer, token, reg
 
+
+class TestAuthTokenMode:
     def test_valid_token_allows(self, base_config, policy_file, tmp_path):
         base_config.policy_file = policy_file
         base_config.gate_auth = "token"
-        issuer, token, reg = self._registry_and_token(tmp_path)
+        issuer, token, reg = _registry_and_token(tmp_path)
         base_config.registry_path = str(tmp_path / "registry.jsonl")
         gw = RaucleGateway(base_config)
         client = _client(gw)
@@ -167,7 +168,7 @@ class TestAuthTokenMode:
     def test_mismatch_declared_denied(self, base_config, policy_file, tmp_path):
         base_config.policy_file = policy_file
         base_config.gate_auth = "token"
-        issuer, token, reg = self._registry_and_token(tmp_path)
+        issuer, token, reg = _registry_and_token(tmp_path)
         base_config.registry_path = str(tmp_path / "registry.jsonl")
         gw = RaucleGateway(base_config)
         client = _client(gw)
@@ -232,6 +233,62 @@ class TestAuthTokenMode:
             headers={"X-Capability-Token": json.dumps(token.to_dict())},
         )
         assert r2.json()["decision"] == "deny"
+
+
+class TestIssuerRegistryTrust:
+    @pytest.mark.parametrize("mode", ["required", "advisory"])
+    def test_operator_seal_cannot_be_removed_after_verification(
+        self, base_config, tmp_path, monkeypatch, mode
+    ):
+        from raucle.audit import Ed25519Signer
+        from raucle.errors import PolicySealRefused
+        from raucle.policy_seal import seal_file, seal_path
+
+        signer = Ed25519Signer.generate()
+        key = tmp_path / "operator.pem"
+        key.write_bytes(signer.public_key_pem())
+        monkeypatch.setenv("RAUCLE_POLICY_SEAL_PUBLIC_KEY", str(key))
+        monkeypatch.setenv("RAUCLE_POLICY_SEALING", mode)
+        issuer, _, registry = _registry_and_token(tmp_path)
+        gateway = RaucleGateway(base_config)
+        if mode == "required":
+            with pytest.raises(PolicySealRefused, match="valid operator seal"):
+                gateway._load_caller_issuers()
+        seal_file(base_config.registry_path, signer)
+        assert gateway._load_caller_issuers() == registry.as_issuer_map()
+        assert issuer.key_id in gateway._load_caller_issuers()
+        seal_path(base_config.registry_path).unlink()
+        with pytest.raises(PolicySealRefused, match="valid operator seal"):
+            gateway._load_caller_issuers()
+
+    def test_uninitialized_snapshot_does_not_pin_a_synthetic_history(self, base_config, tmp_path):
+        from raucle.trust_registry import RegistryIntegrityError
+
+        path = tmp_path / "registry.jsonl"
+        path.touch()
+        gateway = RaucleGateway(base_config)
+        with pytest.raises(RegistryIntegrityError, match="registry has not been initialized"):
+            gateway._load_caller_issuers()
+        issuer, _, _ = _registry_and_token(tmp_path)
+        assert issuer.key_id in gateway._load_caller_issuers()
+
+    def test_issuer_history_keeps_revocation_and_refuses_disappearance(self, base_config, tmp_path):
+        from raucle.trust_registry import RegistryIntegrityError
+
+        issuer, _, registry = _registry_and_token(tmp_path)
+        path = tmp_path / "registry.jsonl"
+        first_snapshot = path.read_bytes()
+        gateway = RaucleGateway(base_config)
+        assert issuer.key_id in gateway._load_caller_issuers()
+        registry.revoke(issuer.key_id, reason="test retirement")
+        assert gateway._load_caller_issuers() == {}
+
+        path.write_bytes(first_snapshot)
+        with pytest.raises(RegistryIntegrityError, match="observed history"):
+            gateway._load_caller_issuers()
+        path.unlink()
+        with pytest.raises(RegistryIntegrityError, match="registry is missing"):
+            gateway._load_caller_issuers()
 
 
 class TestAuthConfigValidation:
