@@ -521,22 +521,20 @@ class TestCodeFlow:
 
 
 class TestMapping:
-    def test_map_by_name_binds_subject(self, idp, users):
+    def test_matching_display_name_does_not_bind_subject(self, idp, users):
         server, _ = idp
         fed = _federation_for(server)
         fed.start()
-        user = fed.map_user(users, {"sub": "subject-1", "preferred_username": "ops.user"})
-        assert user.name == "ops.user"
-        assert user.oidc_sub == "subject-1"
-        assert any(u.oidc_sub == "subject-1" for u in users.list_users())
+        with pytest.raises(admin_oidc.OIDCError, match="MAPPING_ERROR"):
+            fed.map_user(users, {"sub": "subject-1", "preferred_username": "ops.user"})
+        assert not users.resolve("a" * 40).oidc_sub
 
     def test_map_by_bound_subject(self, idp, users):
         server, _ = idp
         fed = _federation_for(server)
         fed.start()
         target = users.resolve("a" * 40)
-        target.oidc_sub = "already-bound"
-        users.persist()
+        users.bind_oidc_subject(target, fed.config.issuer_url, "already-bound")
         user = fed.map_user(users, {"sub": "already-bound"})
         assert user.user_id == target.user_id
 
@@ -544,15 +542,15 @@ class TestMapping:
         server, _ = idp
         fed = _federation_for(server)
         fed.start()
-        with pytest.raises(admin_oidc.OIDCError, match="MAPPING_ERROR") as excinfo:
+        with pytest.raises(admin_oidc.OIDCError, match="MAPPING_ERROR"):
             fed.map_user(users, {"sub": "nobody-9"})
-        assert "nobody-9" in str(excinfo.value)
 
     def test_bound_subject_never_remaps_to_a_second_user(self, idp, users):
         server, _ = idp
         fed = _federation_for(server)
         fed.start()
-        user = fed.map_user(users, {"sub": "subject-2", "preferred_username": "ops.user"})
+        user = users.resolve("a" * 40)
+        users.bind_oidc_subject(user, fed.config.issuer_url, "subject-2")
         assert user.oidc_sub == "subject-2"
         # the same subject arriving under a different display claim STILL goes
         # to the bound user, and an unbound stranger subject maps to nobody
@@ -619,6 +617,7 @@ class TestReceiptedSessions:
             code, verifier, redirect_uri=REDIRECT_URI
         )
         assert token_digest == hashlib.sha256(state.last_id_token.encode()).hexdigest()
+        users.bind_oidc_subject(users.resolve("a" * 40), fed.config.issuer_url, claims["sub"])
         user = fed.map_user(users, claims)
         oidc_session = sessions.open_with_user(
             user, subject=claims.get("sub", ""), id_token_digest=token_digest
@@ -933,15 +932,25 @@ def oidc_client(idp, users, tmp_path, monkeypatch):
     gw = RaucleGateway(cfg)
     from fastapi.testclient import TestClient
 
-    return TestClient(create_admin_app(gw, users)), state, cfg
+    client = TestClient(create_admin_app(gw, users))
+    user_id = users.resolve("a" * 40).user_id
+    binding = client.put(
+        f"/api/users/{user_id}/oidc-subject",
+        headers={"Authorization": "a" * 40},
+        json={"subject": "subject-1"},
+    )
+    assert binding.status_code == 200
+    return client, state, cfg
 
 
-def _complete_oidc_login(client, idp_state):
+def _complete_oidc_login(client, idp_state, totp=""):
     """GET /api/oidc/login, register a matching code, POST the callback."""
     login = client.get("/api/oidc/login").json()
     qs = parse_qs(urlparse(login["authorization_url"]).query)
     code = _register_code(idp_state, challenge=qs["code_challenge"][0], nonce=qs["nonce"][0])
-    return client.post("/api/oidc/callback", json={"code": code, "state": login["state"]})
+    return client.post(
+        "/api/oidc/callback", json={"code": code, "state": login["state"], "totp": totp}
+    )
 
 
 class TestSignInReceipt:
@@ -991,6 +1000,32 @@ class TestSignInReceipt:
             assert segments[2] not in surface  # the signature segment
         # the digest is the evidence; the token never is
         assert hashlib.sha256(token.encode()).hexdigest() in blob
+
+    def test_only_admin_can_assign_unique_oidc_identity(self, oidc_client, users, tmp_path):
+        client, _, _ = oidc_client
+        admin = users.resolve("a" * 40)
+        auditor = users.resolve("b" * 40)
+        body = {"subject": "subject-1"}
+        path = f"/api/users/{auditor.user_id}/oidc-subject"
+        assert client.put(path, headers={"Authorization": "b" * 40}, json=body).status_code == 403
+        assert client.put(path, headers={"Authorization": "a" * 40}, json=body).status_code == 409
+        stored = UserManager(persist_path=tmp_path / "users.jsonl")
+        assert stored.find_by_oidc_sub(ISSUER, "subject-1").user_id == admin.user_id
+        assert stored.find_by_oidc_sub("https://other.example.test", "subject-1") is None
+
+    def test_unmapped_oidc_identity_refused(self, oidc_client, users):
+        client, state, _ = oidc_client
+        users.resolve("a" * 40).oidc_issuer = ""
+        assert _complete_oidc_login(client, state).status_code == 401
+
+    def test_oidc_session_requires_local_totp(self, oidc_client, users, monkeypatch):
+        client, state, _ = oidc_client
+        user = users.resolve("a" * 40)
+        user.mfa_enabled = True
+        user.totp_secret = "test-secret"
+        monkeypatch.setattr(users, "verify_totp", lambda _user, code: code == "123456")
+        assert _complete_oidc_login(client, state).status_code == 401
+        assert _complete_oidc_login(client, state, totp="123456").status_code == 200
 
     def test_key_path_receipt_keeps_the_slice1_field_set(self, users, tmp_path):
         cfg = GatewayConfig(receipt_store=str(tmp_path / "r.jsonl"))

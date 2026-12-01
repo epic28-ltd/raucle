@@ -31,10 +31,12 @@ Discovery, exchange and verification contracts are the slice 1 ones:
    `aud` containing the client id, `exp`/`nbf` windows, and the `nonce` of
    the login request. Any doubt is a named `OIDC_EXCHANGE_ERROR` and no
    session opens.
-4. Subject mapping onto existing RED-032 user records: a bound `oidc_sub`
-   first, then name-claim matches with the binding persisted on first
-   match; an unknown subject is a named `MAPPING_ERROR` (no
-   auto-provisioning).
+4. OIDC sign-in requires an explicit issuer and subject binding. An
+   administrator verifies the subject with the configured identity provider
+   and submits `{"subject":"<verified-subject>"}` to
+   `PUT /api/users/{user_id}/oidc-subject`. Legacy subject-only records
+   require this approval before OIDC sign-in. Users with local MFA enabled
+   also supply their gateway TOTP code during sign-in.
 5. Sessions: `rst_` bearer tokens stored by SHA-256 digest only, TTL and
    cap enforced fail-closed, and open plus close are signed
    `x_admin_session` receipts verifiable by the standard chain verifier.
