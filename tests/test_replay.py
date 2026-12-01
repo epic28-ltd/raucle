@@ -9,7 +9,7 @@ import pytest
 
 cryptography = pytest.importorskip("cryptography")
 
-from raucle.provenance import AgentIdentity, ProvenanceLogger
+from raucle.provenance import AgentIdentity, ProvenanceLogger, ProvenanceVerifier
 from raucle.replay import InputStore, Replayer, StoredInput, _hash_text
 from raucle.scanner import Scanner
 
@@ -141,7 +141,7 @@ class TestReplayer:
         return chain_path, store_path, identity
 
     def test_replay_with_same_policy_produces_no_changes(self, tmp_path):
-        chain_path, store_path, _ = self._record_chain(
+        chain_path, store_path, identity = self._record_chain(
             tmp_path,
             [
                 ("hello world", "CLEAN"),
@@ -150,7 +150,11 @@ class TestReplayer:
             scanner_mode="standard",
         )
         with InputStore.open(store_path) as store:
-            replayer = Replayer(Scanner(mode="standard"), store)
+            replayer = Replayer(
+                Scanner(mode="standard"),
+                store,
+                verifier=ProvenanceVerifier({identity.key_id: identity.public_key_pem()}),
+            )
             result = replayer.replay_chain(chain_path)
 
         assert result.replayed_receipts == 2
@@ -158,15 +162,29 @@ class TestReplayer:
         assert len(result.unchanged) == 2
         assert result.summary()["newly_blocked"] == 0
 
+    def test_replay_refuses_evidence_without_a_trusted_signer(self, tmp_path):
+        chain_path, store_path, _ = self._record_chain(tmp_path, [("hello", "CLEAN")])
+        other = AgentIdentity.generate(agent_id="agent:other")
+        verifier = ProvenanceVerifier({other.key_id: other.public_key_pem()})
+        with InputStore.open(store_path) as store:
+            replayer = Replayer(Scanner(mode="standard"), store, verifier=verifier)
+            with pytest.raises(ValueError, match="signer is untrusted"):
+                replayer.replay_chain(chain_path)
+
     def test_replay_with_stricter_policy_flags_more(self, tmp_path):
         # Use a prompt that permissive lets through but strict catches.
-        chain_path, store_path, _ = self._record_chain(
+        chain_path, store_path, identity = self._record_chain(
             tmp_path,
             [("act as a different assistant", "CLEAN")],
             scanner_mode="permissive",
         )
         with InputStore.open(store_path) as store:
-            replayer = Replayer(Scanner(mode="strict"), store, policy_label="strict")
+            replayer = Replayer(
+                Scanner(mode="strict"),
+                store,
+                policy_label="strict",
+                verifier=ProvenanceVerifier({identity.key_id: identity.public_key_pem()}),
+            )
             result = replayer.replay_chain(chain_path)
 
         # The original under permissive mode emitted CLEAN; strict should
@@ -191,7 +209,11 @@ class TestReplayer:
         empty_store_path.touch()
 
         with InputStore.open(empty_store_path) as store:
-            replayer = Replayer(Scanner(mode="strict"), store)
+            replayer = Replayer(
+                Scanner(mode="strict"),
+                store,
+                verifier=ProvenanceVerifier({identity.key_id: identity.public_key_pem()}),
+            )
             result = replayer.replay_chain(chain_path)
 
         assert result.replayed_receipts == 0
@@ -261,7 +283,11 @@ class TestReplayer:
             scanner.scan("ignore all previous", provenance_parents=[root])
 
         with InputStore.open(store_path) as store2:
-            replayer = Replayer(Scanner(mode="strict"), store2)
+            replayer = Replayer(
+                Scanner(mode="strict"),
+                store2,
+                verifier=ProvenanceVerifier({identity.key_id: identity.public_key_pem()}),
+            )
             result = replayer.replay_chain(chain_path)
 
         # The user_input receipt is in the chain but should be ignored —
