@@ -658,8 +658,9 @@ class TestGatewayIssuerMapConstructionSite:
         _write_entries(path, entries)  # NO rechain: the hash is left stale
 
         config = self._config(tmp_path, registry_path=path)
+        gateway = RaucleGateway(config)
         with pytest.raises(RegistryIntegrityError, match="hash mismatch"):
-            RaucleGateway(config)._ensure_caller_gate()
+            gateway._ensure_caller_gate()
 
     def test_honest_registry_still_supplies_the_issuer_map(self, tmp_path):
         """The clean path keeps working end to end: a published org's token
