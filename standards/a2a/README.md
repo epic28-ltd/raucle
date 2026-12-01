@@ -124,7 +124,10 @@ under provenance spec §14, ignored by non-A2A verifiers.
 4. If B declares a `skill_capabilities[skill]` hash, require the receipt
    to cite a capability whose `policy_proof_hash` matches — i.e. the
    call is within a *proven* authorisation envelope, not just signed.
-5. B records the receipt; it chains into B's own provenance graph, so an
+5. Before authorizing execution, compare `input_hash` against the SHA-256
+   hash of the canonical actual skill input. An omitted input fails
+   authorization. Use the canonical empty object for calls without input.
+6. B records the receipt; it chains into B's own provenance graph, so an
    auditor can later replay the cross-agent flow end to end.
 
 ## 4. Post-quantum hand-offs (`raucle/pq1`, opt-in)

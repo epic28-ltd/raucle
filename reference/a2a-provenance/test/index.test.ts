@@ -51,7 +51,10 @@ test("emit + attach + verify a valid hand-off", async () => {
   assert.ok((msg.extensions as string[]).includes(RAUCLE_A2A_EXTENSION_URI));
   const jws = (msg.metadata as any)[RAUCLE_A2A_EXTENSION_URI].receipt;
 
-  const res = await verifyHandoff(jws, callerCard, calleeCard);
+  const res = await verifyHandoff(jws, callerCard, calleeCard, { amount: 500, to: "acct-1" });
+  const omitted = await verifyHandoff(jws, callerCard, calleeCard, undefined);
+  assert.equal(omitted.ok, false);
+  assert.match(omitted.reason!, /input is required/);
   assert.equal(res.ok, true, res.reason);
   assert.equal(res.skill, "transfer");
 });
@@ -62,7 +65,7 @@ test("rejects a hand-off for a skill the callee does not advertise", async () =>
     issuer: issuerPriv, skill: "delete_everything", targetUrl: calleeCard.url,
     input: {}, parents: ["x".repeat(64)],
   });
-  const res = await verifyHandoff(receipt.jws, callerCard, calleeCard);
+  const res = await verifyHandoff(receipt.jws, callerCard, calleeCard, {});
   assert.equal(res.ok, false);
   assert.match(res.reason!, /not advertised/);
 });
@@ -73,7 +76,7 @@ test("rejects a hand-off aimed at a different target agent", async () => {
     issuer: issuerPriv, skill: "transfer", targetUrl: "https://evil.example/pay",
     input: {}, parents: ["x".repeat(64)],
   });
-  const res = await verifyHandoff(receipt.jws, callerCard, calleeCard);
+  const res = await verifyHandoff(receipt.jws, callerCard, calleeCard, {});
   assert.equal(res.ok, false);
   assert.match(res.reason!, /!= this agent|target/);
 });
@@ -86,7 +89,7 @@ test("rejects a receipt signed by the wrong key (forged caller)", async () => {
     skill: "transfer", targetUrl: calleeCard.url, input: {}, parents: ["x".repeat(64)],
   });
   // callerCard still advertises agent A's real key, so the forged receipt must fail verification.
-  const res = await verifyHandoff(receipt.jws, callerCard, calleeCard);
+  const res = await verifyHandoff(receipt.jws, callerCard, calleeCard, {});
   assert.equal(res.ok, false);
   assert.match(res.reason!, /verification/);
 });
@@ -99,7 +102,7 @@ test("enforces a declared per-skill capability hash", async () => {
     issuer: issuerPriv, skill: "transfer", targetUrl: calleeCard.url, input: {}, parents: ["x".repeat(64)],
   });
   // receipt does not cite the capability hash → rejected
-  const res = await verifyHandoff(receipt.jws, callerCard, calleeCard);
+  const res = await verifyHandoff(receipt.jws, callerCard, calleeCard, {});
   assert.equal(res.ok, false);
   assert.match(res.reason!, /requires capability/);
 });
