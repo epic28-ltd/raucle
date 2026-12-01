@@ -21,7 +21,7 @@ from raucle.cli import main
 from raucle.demo_bundle import bundle_digest, locate_demo_bundle
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PIN = "sha256:12cfd77acdb75f72bb2b078110fa49a3c05019aec887f864f468e3c744f8ab06"
+PIN = "sha256:98519f1f6652e551422df5c130d0156fa25008281c43091e3c36130d8ef9f0b6"
 
 
 def _run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str]:
