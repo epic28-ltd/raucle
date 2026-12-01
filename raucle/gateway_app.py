@@ -20,6 +20,7 @@ from typing import Any
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from raucle.admin_session import SESSION_TOKEN_PREFIX, AdminSessionManager, SessionAuthError
 from raucle.demo_findings import build_demo_findings
@@ -754,6 +755,54 @@ def _serve_conformance_record() -> JSONResponse:
     )
 
 
+class _GateBodySizeMiddleware:
+    """Bound bytes from the receive channel before FastAPI buffers and parses JSON."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+        path = scope["path"].removeprefix(scope.get("root_path", ""))
+        if path != "/gate":
+            await self.app(scope, receive, send)
+            return
+
+        # JSON can encode one non-BMP character as twelve ASCII escape bytes.
+        # Leave room for envelope fields and ordinary formatting.
+        limit = 12 * _gate_payload_limit() + 65_536
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            if len(body) + len(chunk) > limit:
+                response = JSONResponse(
+                    {"detail": "request body exceeds the gate byte size bound"}, status_code=413
+                )
+                await response(scope, receive, send)
+                return
+            body.extend(chunk)
+            if not message.get("more_body", False):
+                break
+
+        buffered: bytes | None = bytes(body)
+        del body
+
+        async def receive_buffered() -> Message:
+            nonlocal buffered
+            if buffered is None:
+                return await receive()
+            message: Message = {"type": "http.request", "body": buffered, "more_body": False}
+            buffered = None
+            return message
+
+        await self.app(scope, receive_buffered, send)
+
+
 def create_gateway_app(gateway: RaucleGateway) -> FastAPI:
     """Create the gateway API app (agent-facing)."""
     app = FastAPI(
@@ -784,6 +833,7 @@ def create_gateway_app(gateway: RaucleGateway) -> FastAPI:
         _limiter = _NullLimiter()
         _refuse_unlimit_serving(_import_error)
 
+    app.add_middleware(_GateBodySizeMiddleware)
     _install_security_headers(app)
 
     @app.get("/api/live-pulse", response_class=None)
@@ -795,7 +845,7 @@ def create_gateway_app(gateway: RaucleGateway) -> FastAPI:
         "/gate",
         responses={
             "400": {"description": "Invalid session_id (bounded-identifier validation)"},
-            "413": {"description": "payload exceeds canonical size bound"},
+            "413": {"description": "Request body or canonical arguments exceed the size bound"},
         },
     )
     @_limiter.limit(os.environ.get("RAUCLE_GATE_ROUTE_LIMIT", "200/minute"))

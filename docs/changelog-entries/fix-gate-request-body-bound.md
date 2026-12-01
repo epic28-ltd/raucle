@@ -1,0 +1,1 @@
+- Bound the request body read before parsing gate JSON and retain the canonical argument size limit.
