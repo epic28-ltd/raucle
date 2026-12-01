@@ -35,7 +35,7 @@ Usage
 
     store = InputStore.open("audit/inputs.jsonl")
     scanner = Scanner(mode="strict")   # the counterfactual policy
-    replayer = Replayer(scanner, store)
+    replayer = Replayer(scanner, store, verifier=trusted_verifier)
     result = replayer.replay_chain("audit/chain.jsonl")
     print(result.summary())
     for change in result.newly_blocked:
@@ -54,7 +54,7 @@ from typing import IO, Any
 
 from raucle.scanner import Scanner
 
-from .provenance import ProvenanceReceipt
+from .provenance import ProvenanceReceipt, ProvenanceVerifier
 
 logger = logging.getLogger(__name__)
 
@@ -364,6 +364,16 @@ _VERDICT_TO_ACTION = {
 }
 
 
+def verify_replay_receipt(raw: Any, verifier: ProvenanceVerifier) -> ProvenanceReceipt:
+    """Authenticate the exact receipt used for a replay comparison."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("jws"), str):
+        raise ValueError("replay requires a signed receipt on every evidence row")
+    receipt = verifier.verify_signed_receipt(raw["jws"])
+    if raw.get("receipt_hash") != receipt.receipt_hash:
+        raise ValueError("replay receipt hash does not match the signed receipt")
+    return receipt
+
+
 class Replayer:
     """Re-run a provenance chain against an alternate :class:`Scanner` policy."""
 
@@ -372,10 +382,12 @@ class Replayer:
         scanner: Scanner,
         input_store: InputStore,
         *,
+        verifier: ProvenanceVerifier,
         policy_label: str = "",
     ) -> None:
         self._scanner = scanner
         self._store = input_store
+        self._verifier = verifier
         self._policy_label = policy_label or f"mode={scanner.mode}"
 
     def replay_chain(self, chain_path: str | Path) -> ReplayResult:
@@ -391,33 +403,17 @@ class Replayer:
                 line = line.strip()
                 if not line:
                     continue
-                try:
-                    raw = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-
+                receipt = verify_replay_receipt(json.loads(line), self._verifier)
                 result.total_receipts += 1
-                self._process_receipt(raw, result)
+                self._process_receipt(receipt, result)
 
         return result
 
-    def _process_receipt(self, raw: dict[str, Any], result: ReplayResult) -> None:
-        # Payload fields live in the signed JWS, not the (minimal §8.1) envelope.
-        # Parse them back from the JWS; fall back to envelope fields only for
-        # legacy rich-envelope chains.
-        receipt_hash = raw.get("receipt_hash", "")
-        operation = raw.get("operation", "")
-        input_hash = raw.get("input_hash", "")
-        original_verdict = raw.get("guardrail_verdict", "")
-        jws = raw.get("jws")
-        if jws:
-            try:
-                parsed = ProvenanceReceipt.from_jws(jws)
-            except ValueError:
-                return
-            operation = parsed.operation.value
-            input_hash = parsed.input_hash
-            original_verdict = parsed.guardrail_verdict
+    def _process_receipt(self, receipt: ProvenanceReceipt, result: ReplayResult) -> None:
+        receipt_hash = receipt.receipt_hash
+        operation = receipt.operation.value
+        input_hash = receipt.input_hash
+        original_verdict = receipt.guardrail_verdict
 
         # Only `guardrail_scan` receipts are replayable. Every other operation
         # describes an event (a model call, a tool call) whose outcome is not a

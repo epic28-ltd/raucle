@@ -3545,6 +3545,15 @@ class ProvenanceVerifier:
 
         return report
 
+    def verify_signed_receipt(self, jws: str) -> ProvenanceReceipt:
+        """Verify one signed receipt against the configured issuer keys."""
+        receipt = ProvenanceReceipt.from_jws(jws, strict=True)
+        if self._require_pq and not _jws_declares_pq1(jws):
+            raise ValueError("receipt requires a hybrid signature")
+        if not self._verify_signature(receipt):
+            raise ValueError("receipt signature is invalid or its signer is untrusted")
+        return receipt
+
     def trace(self, receipt_hash: str, path: str | Path) -> list[ProvenanceReceipt]:
         """Walk the DAG backwards from *receipt_hash* to all roots.
 
