@@ -72,11 +72,22 @@ def _handoff(orch, callee, *, skill="transfer", cap=CAP, target=None, skill_inpu
 def test_valid_handoff_verifies_offline():
     orch, caller, callee = _cards(skill_caps={"transfer": CAP})
     jws = _handoff(orch, callee)
-    v = a2a.verify_handoff(jws, caller, callee)
+    v = a2a.verify_handoff(jws, caller, callee, expected_input=INPUT)
     assert v.ok, v.reason
     assert v.skill == "transfer"
     assert v.receipt_id.startswith("sha256:")
     assert v.payload["operation"] == "agent_handoff"
+
+
+def test_handoff_requires_execution_input_before_reserving_receipt():
+    orch, caller, callee = _cards(skill_caps={"transfer": CAP})
+    jws = _handoff(orch, callee)
+    seen: set[str] = set()
+    verdict = a2a.verify_handoff(jws, caller, callee, seen_receipt_ids=seen)
+    assert not verdict.ok
+    assert "input is required" in verdict.reason
+    assert not seen
+    assert a2a.verify_handoff(jws, caller, callee, expected_input=INPUT, seen_receipt_ids=seen).ok
 
 
 def test_attach_to_message_lists_extension_and_receipt():
@@ -173,8 +184,8 @@ def test_rejects_replay_of_seen_receipt():
     orch, caller, callee = _cards(skill_caps={"transfer": CAP})
     jws = _handoff(orch, callee)
     seen: set[str] = set()
-    assert a2a.verify_handoff(jws, caller, callee, seen_receipt_ids=seen).ok
-    replay = a2a.verify_handoff(jws, caller, callee, seen_receipt_ids=seen)
+    assert a2a.verify_handoff(jws, caller, callee, expected_input=INPUT, seen_receipt_ids=seen).ok
+    replay = a2a.verify_handoff(jws, caller, callee, expected_input=INPUT, seen_receipt_ids=seen)
     assert not replay.ok
     assert "replay" in replay.reason
 
@@ -359,7 +370,7 @@ def test_hybrid_handoff_verifies_offline():
     # slot carries BOTH signatures at the constant framing (64 + 3309 bytes).
     assert len(jws.split(".")) == 3
     assert len(_slot_raw_bytes(jws)) == 64 + 3309
-    v = a2a.verify_handoff(jws, caller, callee)
+    v = a2a.verify_handoff(jws, caller, callee, expected_input=INPUT)
     assert v.ok, v.reason
     assert v.skill == "transfer"
 
@@ -371,10 +382,16 @@ def test_hybrid_handoff_verifies_with_explicit_pq_key():
     orch, hybrid, _caller, callee = _hybrid_cards(skill_caps={"transfer": CAP})
     jws = _hybrid_handoff(orch, hybrid, callee)
     card = _classical_card_from(orch)
-    v = a2a.verify_handoff(jws, card, callee, pq_public_key=hybrid.pq_private.public_key())
+    v = a2a.verify_handoff(
+        jws, card, callee, expected_input=INPUT, pq_public_key=hybrid.pq_private.public_key()
+    )
     assert v.ok, v.reason
     v2 = a2a.verify_handoff(
-        jws, card, callee, pq_public_key=hybrid.pq_private.public_key().public_bytes_raw()
+        jws,
+        card,
+        callee,
+        expected_input=INPUT,
+        pq_public_key=hybrid.pq_private.public_key().public_bytes_raw(),
     )
     assert v2.ok, v2.reason
 
@@ -383,7 +400,7 @@ def test_hybrid_handoff_verifies_with_explicit_pq_key():
 def test_hybrid_handoff_under_require_pq_stays_green():
     orch, hybrid, caller, callee = _hybrid_cards(skill_caps={"transfer": CAP})
     jws = _hybrid_handoff(orch, hybrid, callee)
-    v = a2a.verify_handoff(jws, caller, callee, require_pq=True)
+    v = a2a.verify_handoff(jws, caller, callee, expected_input=INPUT, require_pq=True)
     assert v.ok, v.reason
 
 
@@ -397,7 +414,7 @@ def test_classical_handoff_refused_under_require_pq():
     assert not v.ok
     assert "require_pq" in v.reason
     assert "raucle/pq1" in v.reason
-    assert a2a.verify_handoff(jws, caller, callee).ok
+    assert a2a.verify_handoff(jws, caller, callee, expected_input=INPUT).ok
 
 
 @requires_mldsa
@@ -480,7 +497,7 @@ def test_hybrid_handoff_round_trips_serialisation():
     msg2 = json.loads(json.dumps(msg))
     carried = msg2["metadata"][a2a.RAUCLE_A2A_EXTENSION_URI]["receipt"]
     assert carried == jws
-    v = a2a.verify_handoff(carried, caller, callee)
+    v = a2a.verify_handoff(carried, caller, callee, expected_input=INPUT)
     assert v.ok, v.reason
 
 
