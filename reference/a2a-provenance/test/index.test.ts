@@ -55,6 +55,9 @@ test("emit + attach + verify a valid hand-off", async () => {
   const omitted = await verifyHandoff(jws, callerCard, calleeCard, undefined);
   assert.equal(omitted.ok, false);
   assert.match(omitted.reason!, /input is required/);
+  const mismatch = await verifyHandoff(jws, callerCard, calleeCard, { amount: 501, to: "acct-1" });
+  assert.equal(mismatch.ok, false);
+  assert.match(mismatch.reason!, /does not bind the actual skill input/);
   assert.equal(res.ok, true, res.reason);
   assert.equal(res.skill, "transfer");
 });
