@@ -112,6 +112,10 @@ class AdminSessionManager:
         user = self._users.get_user(api_key or "")
         if user is None:
             raise SessionAuthError("Invalid API key", status=403)
+        self._require_totp(user, x_totp)
+        return self._open(user, auth_method="key")
+
+    def _require_totp(self, user: GatewayUser, x_totp: str | None) -> None:
         if user.requires_mfa():
             if not x_totp or not x_totp.strip():
                 raise SessionAuthError(
@@ -121,7 +125,6 @@ class AdminSessionManager:
             self._record_mfa_attempt(user.user_id)
             if not self._users.verify_totp(user, x_totp):
                 raise SessionAuthError("Invalid TOTP code", status=403)
-        return self._open(user, auth_method="key")
 
     def _record_mfa_attempt(self, user_id: str) -> None:
         """Reserve a TOTP attempt before verification, shared across caller addresses."""
@@ -149,12 +152,14 @@ class AdminSessionManager:
         *,
         subject: str = "",
         id_token_digest: str = "",
+        x_totp: str | None = None,
     ) -> dict[str, Any]:
         """Open a session for an already-authenticated identity (the OIDC
         path after subject mapping). Same receipted semantics as the key
         path; only ``auth_method`` differs. X3 slice 2: the sign-in receipt
         additionally binds the verified OIDC subject and the id-token
         digest; key logins pass neither and keep the slice 1 receipt."""
+        self._require_totp(user, x_totp)
         return self._open(
             user,
             auth_method="oidc",

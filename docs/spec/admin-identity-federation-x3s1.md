@@ -48,11 +48,12 @@ config file`.
    (client_secret_post) and verifies the `id_token`: RS256 against JWKS by
    `kid`, strict `iss`/`aud`/`exp`/`nbf`/`nonce`. Any violation is a named
    `OIDC_EXCHANGE_ERROR`; no session is ever minted on doubt.
-3. **Mapping.** The verified subject resolves to an existing user: bound
-   `oidc_sub` first, else first name-claim match (`preferred_username`,
-   `email`, `name`), with the subject bound and persisted on that first
-   match. Unmapped subject: `MAPPING_ERROR: no admin user maps to OIDC
-   subject '<sub>'`.
+3. OIDC sign-in requires an explicit issuer and subject binding. An
+   administrator verifies the subject with the configured identity provider
+   and submits `{"subject":"<verified-subject>"}` to
+   `PUT /api/users/{user_id}/oidc-subject`. Legacy subject-only records
+   require this approval before OIDC sign-in. Users with local MFA enabled
+   also supply their gateway TOTP code during sign-in.
 4. **Sessions (shared with key logins).** `raucle.admin_session` issues a
    256-bit `rst_` bearer token; only its SHA-256 digest is stored. Receipted
    on open and close via the gateway signer (`x_admin_session` extension:

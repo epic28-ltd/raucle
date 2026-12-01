@@ -1243,7 +1243,7 @@ def create_admin_app(gateway: RaucleGateway, users: UserManager) -> FastAPI:
     _register_authority_routes(app, gateway, check_auth, check_access)
     _register_receipt_routes(app, gateway, check_auth, check_access)
     _register_siem_routes(app, gateway, check_auth, check_access)
-    _register_user_routes(app, users, check_auth, check_access)
+    _register_user_routes(app, users, check_auth, check_access, oidc_federation)
     _register_session_routes(app, users, sessions, oidc_federation)
     _register_config_routes(app, gateway, check_auth, check_access)
     # D5: demo-mode MCP manifest scanning, backed by the real scanner
@@ -2694,8 +2694,12 @@ def _register_siem_routes(
         return {"status": "ok"}
 
 
+class _OIDCBindingRequest(BaseModel):
+    subject: str = Field(min_length=1, max_length=255, pattern=r"^\S+$")
+
+
 def _register_user_routes(
-    app: FastAPI, users: UserManager, check_auth: Any, check_access: Any
+    app: FastAPI, users: UserManager, check_auth: Any, check_access: Any, oidc_federation: Any
 ) -> None:
     """User management and TOTP MFA administration."""
 
@@ -2740,6 +2744,25 @@ def _register_user_routes(
         x_totp: str | None = Header(None, alias="X-TOTP"),
     ) -> dict[str, Any]:
         return _create_user_response(users, check_auth(authorization, x_totp), check_access, req)
+
+    @app.put("/api/users/{user_id}/oidc-subject")
+    def bind_oidc_subject(
+        user_id: str,
+        req: _OIDCBindingRequest,
+        authorization: str | None = Header(None),
+        x_totp: str | None = Header(None, alias="X-TOTP"),
+    ) -> dict[str, str]:
+        check_access(check_auth(authorization, x_totp), "users")
+        if oidc_federation is None:
+            raise HTTPException(503, "OIDC federation is not enabled on this gateway")
+        target = users.resolve(user_id)
+        if target is None or target.user_id != user_id or target.is_expired():
+            raise HTTPException(404, "user not found")
+        try:
+            users.bind_oidc_subject(target, oidc_federation.config.issuer_url, req.subject)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"status": "ok"}
 
     @app.delete(
         "/api/users/{api_key}",
@@ -2918,6 +2941,7 @@ class _OIDCCallbackRequest(BaseModel):
     state: str = ""
     error: str = ""
     error_description: str = ""
+    totp: str = Field("", max_length=6)
 
 
 # Single-use pending OIDC logins live at most this long before the caller
@@ -2975,18 +2999,24 @@ def _oidc_callback_response(
     pending = pending_states.pop(req.state or "", None)
     if pending is None or pending["created_at"] + _OIDC_PENDING_TTL_SECONDS < time.time():
         raise HTTPException(401, f"{admin_oidc.EXCHANGE_ERROR}: unknown or replayed state")
-    claims, token_digest = oidc_federation.exchange_code_with_digest(
-        req.code,
-        pending["code_verifier"],
-        redirect_uri=oidc_federation.config.redirect_uri,
-        expected_nonce=pending["nonce"],
-    )
-    user = oidc_federation.map_user(users, claims)
+    try:
+        claims, token_digest = oidc_federation.exchange_code_with_digest(
+            req.code,
+            pending["code_verifier"],
+            redirect_uri=oidc_federation.config.redirect_uri,
+            expected_nonce=pending["nonce"],
+        )
+        user = oidc_federation.map_user(users, claims)
+    except admin_oidc.OIDCError as exc:
+        raise HTTPException(401, f"{exc.prefix}: OIDC sign-in refused") from exc
     # X3 slice 2: the sign-in receipt cites the subject and the VERIFIED
     # id-token digest; the token content itself never enters evidence.
-    opened = sessions.open_with_user(
-        user, subject=claims.get("sub", ""), id_token_digest=token_digest
-    )
+    try:
+        opened = sessions.open_with_user(
+            user, subject=claims.get("sub", ""), id_token_digest=token_digest, x_totp=req.totp
+        )
+    except SessionAuthError as exc:
+        raise HTTPException(exc.status, exc.reason) from exc
     return {
         "session_token": opened["token"],
         "expires_at": opened["expires_at"],
@@ -4237,7 +4267,8 @@ function handleOidcCallback() {
   const q=new URLSearchParams(window.location.search);
   const code=q.get('code')||'', error=q.get('error')||'';
   if (!code && !error) return false;
-  fetch('/api/oidc/callback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:code,state:q.get('state')||'',error:error})})
+  const totp=error?'':(window.prompt('Enter your gateway MFA code if enrolled, or leave blank.')||'');
+  fetch('/api/oidc/callback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:code,state:q.get('state')||'',error:error,totp:totp})})
     .then(r=>{
       if (r.ok) { r.json().then(d=>{ key=d.session_token; history.replaceState(null,'',window.location.pathname); showMain(); }); return; }
       history.replaceState(null,'',window.location.pathname);

@@ -829,6 +829,7 @@ class GatewayUser:
     # Bound on the first successful OIDC login that maps claims onto this
     # record; it lives in the persisted store, never in any config file.
     oidc_sub: str = ""
+    oidc_issuer: str = ""
 
     def is_expired(self) -> bool:
         if self.expires_at is None:
@@ -880,6 +881,7 @@ def _user_from_record(rec: dict[str, Any], path: Any, lineno: int) -> tuple[Gate
         user_id=rec.get("user_id") or _derive_user_id(key_hash),
     )
     user.oidc_sub = rec.get("oidc_sub") or ""
+    user.oidc_issuer = rec.get("oidc_issuer") or ""
     if rec.get("totp_secret"):
         user.totp_secret = rec["totp_secret"]
         # Files written before RED-032 carry no mfa_enabled flag: a
@@ -930,6 +932,7 @@ class UserManager:
         historical in-memory manager (demo mode relies on this).
         """
         self._users: dict[str, GatewayUser] = {}
+        self._oidc_binding_lock = threading.Lock()
         # TOTP replay guard: user_id -> (accepted code, matched counter).
         self._last_totp: dict[str, tuple[str, int]] = {}
         self._persist_path = Path(persist_path) if persist_path else None
@@ -988,6 +991,7 @@ class UserManager:
             user_id=rec.get("user_id") or _derive_user_id(key_hash),
         )
         user.oidc_sub = rec.get("oidc_sub") or ""
+        user.oidc_issuer = rec.get("oidc_issuer") or ""
         if rec.get("totp_secret"):
             user.totp_secret = rec["totp_secret"]
             # Files written before RED-032 carry no mfa_enabled flag: a
@@ -1021,6 +1025,8 @@ class UserManager:
                 rec["totp_secret"] = user.totp_secret
             if user.oidc_sub:
                 rec["oidc_sub"] = user.oidc_sub
+            if user.oidc_issuer:
+                rec["oidc_issuer"] = user.oidc_issuer
             records.append(rec)
         payload = "".join(_json.dumps(r) + "\n" for r in records)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1197,11 +1203,36 @@ class UserManager:
         """Public flush of the user store (used by OIDC subject binding)."""
         self._persist_users()
 
-    def find_by_oidc_sub(self, sub: str) -> GatewayUser | None:
-        """Resolve a bound OIDC subject to its user, honouring expiry."""
-        for user in self._users.values():
-            if user.oidc_sub == sub:
-                return None if user.is_expired() else user
+    def bind_oidc_subject(self, user: GatewayUser, issuer: str, subject: str) -> None:
+        """Persist an explicitly approved issuer and subject for an existing user."""
+        with self._oidc_binding_lock:
+            if user.oidc_issuer and (user.oidc_issuer, user.oidc_sub) != (issuer, subject):
+                raise ValueError("user already has a different OIDC identity")
+            if any(
+                other is not user and (other.oidc_issuer, other.oidc_sub) == (issuer, subject)
+                for other in self._users.values()
+            ):
+                raise ValueError("OIDC identity is already assigned")
+            previous = user.oidc_issuer, user.oidc_sub
+            user.oidc_issuer, user.oidc_sub = issuer, subject
+            try:
+                self._persist_users()
+            except OSError:
+                user.oidc_issuer, user.oidc_sub = previous
+                raise
+
+    def find_by_oidc_sub(self, issuer: str, subject: str) -> GatewayUser | None:
+        """Resolve a unique, explicitly bound issuer and subject."""
+        if not issuer or not subject:
+            return None
+        with self._oidc_binding_lock:
+            matches = [
+                user
+                for user in self._users.values()
+                if (user.oidc_issuer, user.oidc_sub) == (issuer, subject)
+            ]
+            if len(matches) == 1 and not matches[0].is_expired():
+                return matches[0]
         return None
 
     def can_access(self, handle: str, resource: str) -> bool:
@@ -1216,11 +1247,6 @@ class UserManager:
         if user.role == "auditor":
             return resource in ("stats", "receipts")
         return False
-
-
-# Claims consulted (in order) when binding an OIDC subject to a user for the
-# first time. The token subject itself is authoritative AFTER binding (X3).
-OIDC_MAP_USERNAME_CLAIMS = ("preferred_username", "email", "name")
 
 
 # ---------------------------------------------------------------------------

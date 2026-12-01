@@ -16,11 +16,8 @@ Configuration posture:
   (a 0600 file, same pattern as RAUCLE_ADMIN_KEY_FILE). A configuration
   document that carries an inline ``client_secret`` key refuses with a NAMED
   error so the mistake cannot pass silently.
-- Identity mapping reuses the RED-032 user machinery: an OIDC subject
-  resolves to the existing admin-panel user record (matched by the bound
-  ``oidc_sub`` or the user's ``name``; on first match the subject is bound
-  and persisted). An unknown subject is a NAMED ``MAPPING_ERROR`` - it is
-  never auto-provisioned, because provisioning is a follow-up slice.
+- Identity mapping requires an existing admin-panel user with an explicitly
+  provisioned issuer and subject. Unmapped identities raise ``MAPPING_ERROR``.
 - Tokens issued after an OIDC login are :mod:`raucle.admin_session`
   sessions with the SAME receipted semantics as key-based sessions, and
   the sign-in receipt additionally binds the verified subject plus the
@@ -390,57 +387,20 @@ class OIDCFederation:
             raise OIDCError(EXCHANGE_ERROR, f"id_token kid {kid!r} is not in the current JWKS")
         return entry[0]
 
-    def map_user(self, users: Any, claims: dict[str, Any]) -> GatewayUser | None:
-        """Map verified subject+claims onto an EXISTING admin user record.
-
-        Match order: a user whose persisted ``oidc_sub`` equals the token
-        subject, else a user whose ``name`` equals the ``preferred_username``
-        or ``email`` claim - and on that first match the subject is bound and
-        persisted. An unknown subject is a NAMED MAPPING_ERROR: no user is
-        auto-provisioned in this slice.
-        """
-        sub = claims.get("sub") or ""
-        bound = _match_bound_subject(users, sub)
-        if bound is not None:
-            return bound
-        claimed = _match_username_claim(users, claims, sub)
-        if claimed is not None:
-            return claimed
-        raise OIDCError(
-            MAPPING_ERROR,
-            f"no admin user maps to OIDC subject {sub!r}; bind the subject or "
-            "create a user whose name matches the token claims",
-        )
+    def map_user(self, users: Any, claims: dict[str, Any]) -> GatewayUser:
+        """Map a verified subject to an explicitly provisioned local identity."""
+        subject = claims.get("sub")
+        if isinstance(subject, str):
+            user = users.find_by_oidc_sub(self.config.issuer_url, subject)
+            if user is not None:
+                return user
+        raise OIDCError(MAPPING_ERROR, "no local user is bound to this OIDC identity")
 
     def _require_started(self) -> None:
         if not self._started:
             raise _discovery_error("federation has not started; discovery must succeed first")
         if not self.authorization_endpoint or not self.token_endpoint:
             raise _discovery_error("discovery left required endpoints unset")
-
-
-def _match_bound_subject(users: Any, sub: str) -> GatewayUser | None:
-    """The admin user whose persisted ``oidc_sub`` already equals ``sub``, if any."""
-    for user in users.list_users():
-        if getattr(user, "oidc_sub", "") and user.oidc_sub == sub:
-            return user
-    return None
-
-
-def _match_username_claim(users: Any, claims: dict[str, Any], sub: str) -> GatewayUser | None:
-    """Bind ``sub`` onto a user matching a username claim, persisting the binding."""
-    from raucle.gateway import OIDC_MAP_USERNAME_CLAIMS
-
-    for claim_name in OIDC_MAP_USERNAME_CLAIMS:
-        candidate = claims.get(claim_name)
-        if isinstance(candidate, str) and candidate:
-            for user in users.list_users():
-                if not getattr(user, "oidc_sub", "") and user.name == candidate:
-                    user.oidc_sub = sub
-                    users.persist()
-                    logger.info("bound OIDC subject %s to admin user %s", sub, user.user_id)
-                    return user
-    return None
 
 
 def _verify_id_token_signature(key: Any, parts: list[str]) -> None:
