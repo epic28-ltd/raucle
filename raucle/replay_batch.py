@@ -48,6 +48,7 @@ Usage
             scanner=Scanner(mode="strict"),
             input_store=store,
             policy_label="candidate-2026-11-strict",
+            verifier=trusted_verifier,
         )
         report = harness.run(
             "audit/chain.jsonl",
@@ -66,10 +67,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from raucle.replay import _VERDICT_TO_ACTION, InputStore, Replayer
+from raucle.replay import _VERDICT_TO_ACTION, InputStore, Replayer, verify_replay_receipt
 from raucle.scanner import Scanner
 
-from .provenance import ProvenanceReceipt
+from .provenance import ProvenanceVerifier
 
 _SAMPLE_STRATEGIES = ("recent", "stratified")
 
@@ -164,6 +165,7 @@ class BatchReport:
 def _load_replayable_receipts(
     chain_path: str | Path,
     store: InputStore,
+    verifier: ProvenanceVerifier,
 ) -> tuple[list[SampledReceipt], int]:
     """Collect replayable guardrail-scan receipts plus their input timestamps.
 
@@ -176,25 +178,10 @@ def _load_replayable_receipts(
             line = line.strip()
             if not line:
                 continue
-            try:
-                raw = json.loads(line)
-            except json.JSONDecodeError:
-                skipped += 1
-                continue
-
-            operation = raw.get("operation", "")
-            input_hash = raw.get("input_hash", "")
-            verdict = raw.get("guardrail_verdict", "")
-            jws = raw.get("jws")
-            if jws:
-                try:
-                    parsed = ProvenanceReceipt.from_jws(jws)
-                except ValueError:
-                    skipped += 1
-                    continue
-                operation = parsed.operation.value
-                input_hash = parsed.input_hash
-                verdict = parsed.guardrail_verdict
+            receipt = verify_replay_receipt(json.loads(line), verifier)
+            operation = receipt.operation.value
+            input_hash = receipt.input_hash
+            verdict = receipt.guardrail_verdict
 
             if operation != "guardrail_scan" or not input_hash or not verdict:
                 skipped += 1
@@ -207,7 +194,7 @@ def _load_replayable_receipts(
 
             receipts.append(
                 SampledReceipt(
-                    receipt_hash=raw.get("receipt_hash", ""),
+                    receipt_hash=receipt.receipt_hash,
                     input_hash=input_hash,
                     original_verdict=verdict,
                     created_at=stored.created_at,
@@ -268,13 +255,15 @@ def select_sample(
     chain_path: str | Path,
     store: InputStore,
     plan: SamplePlan,
+    *,
+    verifier: ProvenanceVerifier,
 ) -> tuple[list[SampledReceipt], dict[str, Any]]:
     """Pick a bounded, deterministic sample of replayable receipts.
 
     Returns the chosen receipts and a description of what was applied
     (used verbatim in the report so the selection is documented there).
     """
-    all_receipts, skipped = _load_replayable_receipts(chain_path, store)
+    all_receipts, skipped = _load_replayable_receipts(chain_path, store, verifier)
 
     if plan.strategy == "recent":
         chosen, strata = _sample_recent(all_receipts, plan)
@@ -304,6 +293,7 @@ class BatchHarness:
         input_store: InputStore,
         *,
         policy_label: str,
+        verifier: ProvenanceVerifier,
     ) -> None:
         if not policy_label:
             raise ValueError(
@@ -312,12 +302,15 @@ class BatchHarness:
             )
         self._scanner = scanner
         self._store = input_store
+        self._verifier = verifier
         self._policy_label = policy_label
 
     def run(self, chain_path: str | Path, plan: SamplePlan) -> BatchReport:
         """Select the sample, replay it, and return the summary report."""
         started = time.monotonic()
-        chosen, sample_summary = select_sample(chain_path, self._store, plan)
+        chosen, sample_summary = select_sample(
+            chain_path, self._store, plan, verifier=self._verifier
+        )
 
         # Replay only the bounded sample: write the chosen receipt lines to a
         # scratch sub-chain so per-run cost scales with the limit, not the
@@ -326,6 +319,7 @@ class BatchHarness:
             self._scanner,
             self._store,
             policy_label=self._policy_label,
+            verifier=self._verifier,
         )
         with tempfile.TemporaryDirectory() as tmp_dir:
             subchain = Path(tmp_dir) / "sample.jsonl"

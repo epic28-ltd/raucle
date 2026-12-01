@@ -274,10 +274,10 @@ class TestPDFExtractionControl:
 
         pdf = tmp_path / "document.pdf"
         pdf.write_bytes(b"fixture")
-        initial = SimpleNamespace(
-            zlib_maximum_output_length=32 * 1024 * 1024,
-            lzw_maximum_output_length=1024,
-        )
+        from raucle.multimodal import _PDF_STREAM_LIMIT_FIELDS
+
+        initial = SimpleNamespace(**dict.fromkeys(_PDF_STREAM_LIMIT_FIELDS, 32 * 1024 * 1024))
+        initial.lzw_maximum_output_length = 1024
         current = initial
 
         @contextmanager
@@ -312,23 +312,24 @@ class TestPDFExtractionControl:
             MultimodalScanner(Scanner()).scan_pdf(pdf)
         assert current is initial
 
-    def test_legacy_parser_honours_accumulated_text_budget(self, tmp_path, monkeypatch):
+    def test_legacy_parser_is_refused_before_reading_pages(self, tmp_path, monkeypatch):
         import sys
         from types import SimpleNamespace
 
         pdf = tmp_path / "document.pdf"
         pdf.write_bytes(b"fixture")
-        page = SimpleNamespace(extract_text=lambda: "text")
+
+        def read_pdf(_path):
+            pytest.fail("legacy parser opened the PDF")
+
         monkeypatch.setitem(
             sys.modules,
             "pypdf",
             SimpleNamespace(
-                PdfReader=lambda path: SimpleNamespace(pages=[page, page]),
+                PdfReader=read_pdf,
                 errors=SimpleNamespace(PyPdfError=RuntimeError),
             ),
         )
         scanner = MultimodalScanner(Scanner())
-        assert scanner.scan_pdf(pdf).extracted_text == "text\ntext"
-        monkeypatch.setattr("raucle.multimodal._MAX_PDF_TEXT_CHARS", 8)
-        with pytest.raises(ValueError, match="extracted text exceeds character cap"):
+        with pytest.raises(ValueError, match="pypdf 6.21.4 or newer is required"):
             scanner.scan_pdf(pdf)

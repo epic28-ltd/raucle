@@ -293,7 +293,17 @@ class TestOverflowContract:
             # let the writer drain the blocked fills before the next
             # submit, so the second gate call is deterministic
             _wait_until(lambda: sc.store.total_receipt_count() == filled)
-            second = _gate(client_gw)
+            # Distinct per-call trace id: the refused and second gate calls
+            # carry identical tools/args/agent, and two mints in the same
+            # wall-clock second with equal latency_us sign a byte-identical
+            # JWS (iat is int(time.time())) — one shared receipt_hash. That
+            # colliding-but-legitimate second receipt made the absence
+            # assert below fail on a loaded CI runner (3.13 leg, 1 Dec
+            # 08:23Z). trace_id binds into x_gate, so a different id gives
+            # the second receipt its own hash and keeps the refusal-absence
+            # check exact: the refused hash can then only appear if the
+            # refused envelope itself ever reached the chain.
+            second = _gate(client_gw, 1)
             expected = filled + 2  # fills + advisory + second gate receipt
             _wait_until(lambda: sc.store.total_receipt_count() == expected)
 

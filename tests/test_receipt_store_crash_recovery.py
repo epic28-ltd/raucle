@@ -442,6 +442,60 @@ class TestSealedSegmentVerifyAfterRecovery:
         for receipt_hash in receipt_hashes:
             assert store.find_by_hash(receipt_hash) is not None
 
+    def test_restore_counts_records_never_unique_hashes(self, tmp_path):
+        """The identity contract beneath the restore count: two mints of ONE
+        gate call that land in the same wall-clock second (iat is
+        ``int(time.time())``) with equal ``latency_us`` sign a byte-identical
+        JWS and share one receipt_hash, while the chain of record keeps every
+        line. The restore count is therefore per-record, never
+        per-unique-hash — counting unique hashes (``len(set)``) reads 3 == 2
+        the moment one collision happens (seen in CI on the 3.12 leg,
+        30 Nov). The same envelope minted twice into sealed segments is the
+        deterministic image of that collision."""
+        gw = _seg_gateway(tmp_path)
+        gw.check_tool_call("lookup_balance", {"account": "ACC-001"}, agent_id="agent:svc")
+        line = (
+            (tmp_path / "segments" / "seg-000000.jsonl").read_text(encoding="utf-8").splitlines()[0]
+        )
+
+        mint_dir = tmp_path / "mint"
+        mint = SegmentedReceiptStore(base_dir=mint_dir, max_segment_bytes=400)
+        mint.append_line(line)
+        mint.append_line(line)  # the identical mint again: 2 records, 1 hash
+
+        segments = sorted(mint_dir.glob("seg-*.jsonl"))
+        sealed = segments[:-1] if os.access(segments[-1], os.W_OK) else segments
+        assert len(sealed) == 2
+        archive_dir = tmp_path / "archive"
+        archive_dir.mkdir()
+        for segment in sealed:
+            meta_name = segment.name + ".meta"
+            shutil.copy2(segment, archive_dir / segment.name)
+            shutil.copy2(mint_dir / meta_name, archive_dir / meta_name)
+
+        restore_dir = tmp_path / "restore"
+        shutil.copytree(archive_dir, restore_dir)
+        receipt_count = 0
+        receipt_hashes = set()
+        for segment in sealed:
+            restored = restore_dir / segment.name
+            meta = json.loads(restored.with_suffix(".jsonl.meta").read_text(encoding="utf-8"))
+            records = [
+                json.loads(one_line)
+                for one_line in restored.read_text(encoding="utf-8").splitlines()
+                if one_line.strip()
+            ]
+            assert meta["receipt_count"] == len(records) == 1
+            receipt_count += len(records)
+            receipt_hashes.update(record["receipt_hash"] for record in records)
+
+        store = SegmentedReceiptStore(base_dir=restore_dir)
+        # per-record, never per-unique-hash: 2 records share 1 receipt hash
+        # and both must survive the restore count and hash lookup.
+        assert store.total_receipt_count() == receipt_count == 2
+        assert len(receipt_hashes) == 1
+        assert store.find_by_hash(next(iter(receipt_hashes))) is not None
+
     def test_truncated_record_in_sealed_segment_caught_on_verify(self, tmp_path):
         gw, segdir, sealed = self._store_with_sealed_segments(tmp_path)
         seg_path = sealed[0]
