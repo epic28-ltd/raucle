@@ -7,7 +7,7 @@ and the boot memory preflight projects the window budget, not the store size.
 Before that architecture, the boot mapped the whole audit chain and the
 receipt-store segment index into memory (about two times the file size in
 resident memory), and long-running deployments eventually met a boot the box
-could not hold (observed live on 18 November 2026 on demo.raucle.com:
+could not hold (observed live on 18 November 2026 on the gateway:
 gateway-audit.jsonl at 12.2 GB and index.sqlite at 15 GB, 23.4 GB resident,
 three kernel kills, the demo serving 502 until rotation). This runbook is the
 operator response, and `rotate-chain` is the safe way to execute it.
@@ -60,7 +60,7 @@ operator response, and `rotate-chain` is the safe way to execute it.
 
 ## The incident this encodes (18 November 2026, worked example)
 
-demo.raucle.com served 502 after a routine deploy: the boot ballooned to
+The gateway served 502 after a routine deploy: the boot ballooned to
 23.4 GB resident on a 24 GB box (the chain had crossed the wall between
 restarts; the previous container had been up for six days, so the wall was
 invisible until a rebuild). Two independent crash signatures followed: the

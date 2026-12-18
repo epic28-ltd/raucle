@@ -163,9 +163,7 @@ https://acme.bank/.well-known/raucle-policies/       # the policy registry (one 
 https://acme.bank/raucle-proofs/                     # (optional) the Lean 4 development tree
 ```
 
-The verifier-side walkthrough is in
-[raucle.com /demo](https://raucle.com/demo/) — share that link with
-your auditors.
+
 
 ### 5. Smoke-test
 
