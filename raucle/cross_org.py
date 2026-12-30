@@ -572,6 +572,9 @@ def verify_receipt_cross_org(
             require_pq=require_pq,
         ),
         envelopes,
+        expected_receipt_set_root=expected_receipt_set_root,
+        expected_receipt_count=expected_receipt_count,
+        require_complete=require_complete,
     )
     _classify_scope(verdict, report, caps, kids)
     verdict.completeness_status = report.completeness_status
