@@ -145,6 +145,12 @@ def test_audit_pack_can_require_an_external_receipt_set_pin(tmp_path):
     assert full.completeness_status == "PASS"
     assert full.overall_verdict == "ALLOW"
 
+    no_pin = verify_pack(full_pack, require_complete=True)
+    assert no_pin.chain_valid is True
+    assert no_pin.completeness_status == "NOT_EVALUABLE"
+    assert no_pin.overall_verdict == "NOT_EVALUABLE"
+    assert no_pin.ok is False
+
     # A second, internally consistent pack contains only the root receipt.
     # Its own PACK/manifest signatures and member hashes are all valid, but
     # the independently pinned original receipt-set commitment exposes loss.
