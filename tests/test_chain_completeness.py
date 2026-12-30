@@ -170,3 +170,31 @@ def test_audit_pack_can_require_an_external_receipt_set_pin(tmp_path):
     assert partial.completeness_status == "REFUSE"
     assert partial.overall_verdict == "REFUSE"
     assert partial.ok is False
+
+
+def test_cross_org_receipt_leg_carries_completeness_pin(tmp_path):
+    from raucle.cross_org import _run_provenance_leg
+
+    chain = tmp_path / "chain.jsonl"
+    verifier, records, hashes = _make_chain(chain)
+    full = _run_provenance_leg(
+        verifier,
+        records,
+        expected_receipt_set_root=receipt_set_root(hashes),
+        expected_receipt_count=2,
+        require_complete=True,
+    )
+    assert full.valid is True
+    assert full.completeness_status == "PASS"
+    assert full.overall_verdict == "ALLOW"
+
+    partial = _run_provenance_leg(
+        verifier,
+        records[:1],
+        expected_receipt_set_root=receipt_set_root(hashes),
+        expected_receipt_count=2,
+        require_complete=True,
+    )
+    assert partial.valid is True
+    assert partial.completeness_status == "REFUSE"
+    assert partial.overall_verdict == "REFUSE"
