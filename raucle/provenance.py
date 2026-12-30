@@ -1844,10 +1844,10 @@ class VerificationReport:
             "unauthorised_sanitisations": self.unauthorised_sanitisations,
             "tampered_receipts": self.tampered_receipts,
             "errors": self.errors,
+        }
         if self.completeness_status is not None:
             d["completeness_status"] = self.completeness_status
             d["overall_verdict"] = self.overall_verdict
-        }
         # Receipts v1.2 (K3): the row set is OPTIONAL evidence. Emitting
         # the key on a chain with no v1.2 blocks would change the report
         # body shape for every existing consumer (pack reproducibility,
