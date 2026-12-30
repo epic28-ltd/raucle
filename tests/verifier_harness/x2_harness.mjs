@@ -194,6 +194,20 @@ await check(xclean.registry_ok && xclean.chain_valid && xclean.scope === true, "
 await check(xclean.log_status === "LOG-INCLUDED" && xclean.registered_at !== null, "registration leg included", xclean.log_reasons);
 await check(xclean.issuer === "org-a" && xclean.receipt_count === 2, "issuer and receipt count", [xclean.issuer, xclean.receipt_count]);
 
+const xorgEnvs = xorg.chain.split("\\n").filter(Boolean).map((line) => JSON.parse(line));
+const xorgRoot = await X2V.receiptSetRoot(xorgEnvs.map((env) => env.receipt_hash));
+const xorgPinned = await X2V.verifyCrossOrg(xorg.chain, xorg.registry, xopts({
+  expectedReceiptSetRoot: xorgRoot, expectedReceiptCount: xorgEnvs.length, requireComplete: true,
+}));
+await check(xorgPinned.valid === true && xorgPinned.completeness_status === "PASS" &&
+  xorgPinned.overall_verdict === "ALLOW", "cross-org complete receipt set passes", xorgPinned.reasons);
+const xorgTruncated = await X2V.verifyCrossOrg(JSON.stringify(xorgEnvs[0]), xorg.registry, xopts({
+  logProofText: null, logOperatorPem: null,
+  expectedReceiptSetRoot: xorgRoot, expectedReceiptCount: xorgEnvs.length, requireComplete: true,
+}));
+await check(xorgTruncated.valid === false && xorgTruncated.completeness_status === "REFUSE" &&
+  xorgTruncated.overall_verdict === "REFUSE", "cross-org truncated set refused", xorgTruncated.reasons);
+
 // 10b. cross-org without the log proof: still valid, residual named
 const xnoLog = await X2V.verifyCrossOrg(xorg.chain, xorg.registry, xopts({ logProofText: null, logOperatorPem: null }));
 await check(xnoLog.valid === true && xnoLog.log_status === null &&
