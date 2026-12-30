@@ -3532,6 +3532,9 @@ class ProvenanceVerifier:
                             )
                         )
                         report.valid = False
+                        if assess_completeness:
+                            report.completeness_status = "NOT_EVALUABLE"
+                            report.overall_verdict = "REFUSE"
                         return report
 
                 raw = self._parse_chain_line(line, line_no, report)
@@ -3570,6 +3573,9 @@ class ProvenanceVerifier:
                 )
             )
             report.valid = False
+            if assess_completeness:
+                report.completeness_status = "NOT_EVALUABLE"
+                report.overall_verdict = "REFUSE"
             return report
 
         # Second pass: DAG integrity + taint monotonicity
