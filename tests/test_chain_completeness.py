@@ -107,3 +107,66 @@ def test_legacy_call_keeps_integrity_only_report_shape(tmp_path):
     assert report.valid is True
     assert report.completeness_status is None
     assert "completeness_status" not in report.to_dict()
+
+
+def test_audit_pack_can_require_an_external_receipt_set_pin(tmp_path):
+    from raucle.audit_pack import build_pack, verify_pack
+
+    chain = tmp_path / "chain.jsonl"
+    identity = AgentIdentity.generate(agent_id="agent:pack-completeness")
+    custodian = AgentIdentity.generate(agent_id="agent:custodian")
+    with ProvenanceLogger(agent=identity, sink_path=chain) as logger:
+        root = logger.record_user_input(text="pack source")
+        logger.record_model_call(
+            parents=[root], model="test-model", input_text="pack source", output_text="result"
+        )
+    hashes = [
+        json.loads(line)["receipt_hash"]
+        for line in chain.read_text().splitlines()
+        if line.strip()
+    ]
+    trusted_root = receipt_set_root(hashes)
+    keys = {identity.key_id: identity.public_key_pem()}
+    full_pack = tmp_path / "full-pack"
+    build_pack(
+        chain_path=chain,
+        public_keys=keys,
+        audit_key_pem=custodian.private_key_pem(),
+        out_dir=full_pack,
+        generated_at=1700000000,
+    )
+    full = verify_pack(
+        full_pack,
+        expected_receipt_set_root=trusted_root,
+        expected_receipt_count=2,
+        require_complete=True,
+    )
+    assert full.ok is True
+    assert full.completeness_status == "PASS"
+    assert full.overall_verdict == "ALLOW"
+
+    # A second, internally consistent pack contains only the root receipt.
+    # Its own PACK/manifest signatures and member hashes are all valid, but
+    # the independently pinned original receipt-set commitment exposes loss.
+    first = json.loads(chain.read_text().splitlines()[0])
+    truncated = tmp_path / "truncated.jsonl"
+    truncated.write_text(json.dumps(first) + "\\n")
+    truncated_pack = tmp_path / "truncated-pack"
+    build_pack(
+        chain_path=truncated,
+        public_keys=keys,
+        audit_key_pem=custodian.private_key_pem(),
+        out_dir=truncated_pack,
+        generated_at=1700000000,
+    )
+    partial = verify_pack(
+        truncated_pack,
+        expected_receipt_set_root=trusted_root,
+        expected_receipt_count=2,
+        require_complete=True,
+    )
+    assert partial.integrity_ok is True
+    assert partial.chain_valid is True
+    assert partial.completeness_status == "REFUSE"
+    assert partial.overall_verdict == "REFUSE"
+    assert partial.ok is False
