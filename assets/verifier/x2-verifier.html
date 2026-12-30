@@ -360,8 +360,19 @@ var X2V = (function () {
     return r;
   }
 
-  async function verifyChainText(text, keymap) {
-    var rawLines = String(text).replace(/\r/g, "").split("\n").filter(function (l) { return l.trim(); });
+  async function receiptSetRoot(receiptHashes) {
+    var hashes = receiptHashes.slice();
+    var digestPattern = /^sha256:[0-9a-f]{64}$/;
+    if (hashes.some(function (h) { return typeof h !== "string" || !digestPattern.test(h); })) {
+      throw new Error("receipt-set members must be sha256:<64 lowercase hex> digests");
+    }
+    if (new Set(hashes).size !== hashes.length) throw new Error("receipt-set members must be unique");
+    hashes.sort();
+    var material = "raucle-receipt-set/v1\\n" + hashes.map(function (h) { return h + "\\n"; }).join("");
+    return "sha256:" + await sha256hex(enc(material));
+  }
+
+  async function verifyChainText(text, keymap, opts) {\n    opts = opts || {};\n    var rawLines = String(text).replace(/\r/g, "").split("\n").filter(function (l) { return l.trim(); });
     var results = [];
     var hashes = Object.create(null);
     var valid = true;
@@ -399,7 +410,36 @@ var X2V = (function () {
         });
       } catch (e) { /* already failing above */ }
     });
-    return { valid: valid, receipt_count: results.length, lines: results };
+    var out = { valid: valid, receipt_count: results.length, lines: results };
+    var assess = opts.requireComplete === true ||
+      opts.expectedReceiptSetRoot !== undefined || opts.expectedReceiptCount !== undefined;
+    if (assess) {
+      if ((opts.expectedReceiptSetRoot === undefined) !== (opts.expectedReceiptCount === undefined)) {
+        throw new Error("expectedReceiptSetRoot and expectedReceiptCount must be supplied together");
+      }
+      if (opts.expectedReceiptSetRoot === undefined) {
+        out.completeness_status = "NOT_EVALUABLE";
+      } else {
+        if (typeof opts.expectedReceiptSetRoot !== "string" ||
+            !/^sha256:[0-9a-f]{64}$/.test(opts.expectedReceiptSetRoot) ||
+            !Number.isSafeInteger(opts.expectedReceiptCount) || opts.expectedReceiptCount < 0) {
+          throw new Error("invalid expected receipt-set root/count");
+        }
+        var actualRoot = await receiptSetRoot(Object.keys(hashes));
+        if (Object.keys(hashes).length !== opts.expectedReceiptCount ||
+            actualRoot !== opts.expectedReceiptSetRoot) {
+          out.completeness_status = "REFUSE";
+          out.completeness_reason = "receipt-set completeness mismatch: expected count=" +
+            opts.expectedReceiptCount + ", root=" + opts.expectedReceiptSetRoot +
+            "; observed count=" + Object.keys(hashes).length + ", root=" + actualRoot;
+        } else {
+          out.completeness_status = "PASS";
+        }
+      }
+      out.overall_verdict = !valid || out.completeness_status === "REFUSE" ? "REFUSE" :
+        (out.completeness_status === "NOT_EVALUABLE" ? "NOT_EVALUABLE" : "ALLOW");
+    }
+    return out;
   }
 
   /* --- audit pack verification ------------------------------------------- */
@@ -1309,7 +1349,7 @@ var X2V = (function () {
 
   return {
     b64uDecode: b64uDecode, b64Decode: b64Decode, canonBytes: canonBytes, canon: canon,
-    parseNoDup: parseNoDup, sha256hex: sha256hex, pemToRawEd25519: pemToRawEd25519,
+    parseNoDup: parseNoDup, sha256hex: sha256hex, receiptSetRoot: receiptSetRoot, pemToRawEd25519: pemToRawEd25519,
     edVerify: edVerify, verifyChainText: verifyChainText, verifyChainEnvelope: verifyChainEnvelope,
     verifyIndex: verifyIndex, verifyManifest: verifyManifest, verifyPack: verifyPack,
     verifySingleJWS: verifySingleJWS, verifyRegistryArtifact: verifyRegistryArtifact,
