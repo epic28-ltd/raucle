@@ -1799,9 +1799,6 @@ class VerificationReport:
 
     valid: bool
     receipt_count: int
-    # Completeness is separate from integrity. None means no assessment.
-    completeness_status: str | None = None
-    overall_verdict: str | None = None
     signature_failures: int = 0
     parent_link_failures: int = 0
     taint_monotonicity_failures: int = 0
@@ -1832,6 +1829,9 @@ class VerificationReport:
     # byte-stable for pack reproducibility and fixture digests.
     traversal_receipts_expanded: int = 0
     traversal_edges_examined: int = 0
+    # Completeness is separate from integrity. None means no assessment.
+    completeness_status: str | None = None
+    overall_verdict: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -3597,14 +3597,14 @@ class ProvenanceVerifier:
             else:
                 actual_root = receipt_set_root(receipts_by_hash)
                 if (
-                    report.receipt_count != expected_receipt_count
+                    len(receipts_by_hash) != expected_receipt_count
                     or actual_root != expected_receipt_set_root
                 ):
                     report.completeness_status = "REFUSE"
                     report.errors.append(
                         "receipt-set completeness mismatch: expected "
                         f"count={expected_receipt_count}, root={expected_receipt_set_root}; "
-                        f"observed count={report.receipt_count}, root={actual_root}"
+                        f"observed count={len(receipts_by_hash)}, root={actual_root}"
                     )
                 else:
                     report.completeness_status = "PASS"
