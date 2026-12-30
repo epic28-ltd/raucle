@@ -1776,12 +1776,32 @@ class ProvenanceVerifierBounds:
         return cls(**kwargs)
 
 
+def receipt_set_root(receipt_hashes: Any) -> str:
+    """Return the v1 deterministic commitment to a complete receipt set.
+
+    The commitment is over unique sha256:<hex> receipt hashes, sorted
+    lexicographically. The caller must obtain the expected root and count
+    from an independently trusted channel; this function does not
+    authenticate a producer-supplied checkpoint.
+    """
+    hashes = list(receipt_hashes)
+    if any(not _is_sha256_digest(value) for value in hashes):
+        raise ValueError("receipt-set members must be sha256:<64 lowercase hex> digests")
+    if len(hashes) != len(set(hashes)):
+        raise ValueError("receipt-set members must be unique")
+    material = "raucle-receipt-set/v1\n" + "".join(value + "\n" for value in sorted(hashes))
+    return _SHA256_PREFIX + hashlib.sha256(material.encode("ascii")).hexdigest()
+
+
 @dataclass
 class VerificationReport:
     """Outcome of verifying a provenance chain."""
 
     valid: bool
     receipt_count: int
+    # Completeness is separate from integrity. None means no assessment.
+    completeness_status: str | None = None
+    overall_verdict: str | None = None
     signature_failures: int = 0
     parent_link_failures: int = 0
     taint_monotonicity_failures: int = 0
@@ -1824,6 +1844,9 @@ class VerificationReport:
             "unauthorised_sanitisations": self.unauthorised_sanitisations,
             "tampered_receipts": self.tampered_receipts,
             "errors": self.errors,
+        if self.completeness_status is not None:
+            d["completeness_status"] = self.completeness_status
+            d["overall_verdict"] = self.overall_verdict
         }
         # Receipts v1.2 (K3): the row set is OPTIONAL evidence. Emitting
         # the key on a chain with no v1.2 blocks would change the report
@@ -3407,8 +3430,33 @@ class ProvenanceVerifier:
             report.errors.append(f"line {line_no}: unsupported x_timestamp mode {mode!r}")
             report.valid = False
 
-    def verify_chain(self, path: str | Path) -> VerificationReport:
-        """Verify a JSONL chain file."""
+    def verify_chain(
+        self,
+        path: str | Path,
+        *,
+        expected_receipt_set_root: str | None = None,
+        expected_receipt_count: int | None = None,
+        require_complete: bool = False,
+    ) -> VerificationReport:
+        """Verify a chain and optionally compare it with an independently pinned receipt-set commitment.
+
+        Expected root/count values are trust inputs supplied by the caller,
+        never values learned from the chain being checked. Supplying only
+        one is a configuration error. A missing pin is NOT_EVALUABLE when
+        completeness is required; a mismatching pin is REFUSE. Legacy
+        callers retain the original integrity-only valid semantics.
+        """
+        if (expected_receipt_set_root is None) != (expected_receipt_count is None):
+            raise ValueError("expected_receipt_set_root and expected_receipt_count must be supplied together")
+        if expected_receipt_set_root is not None and not _is_sha256_digest(expected_receipt_set_root):
+            raise ValueError("expected_receipt_set_root must be a sha256:<64 lowercase hex> digest")
+        if expected_receipt_count is not None and (
+            not isinstance(expected_receipt_count, int)
+            or isinstance(expected_receipt_count, bool)
+            or expected_receipt_count < 0
+        ):
+            raise ValueError("expected_receipt_count must be a non-negative integer")
+        assess_completeness = require_complete or expected_receipt_set_root is not None
         # pythonsecurity:S8707 CLI-input pattern (the engine-proven recipe
         # from raucle/policy_regression): canonicalise the chain path at
         # its first use, before any read, via the helper below (extracted
@@ -3542,6 +3590,30 @@ class ProvenanceVerifier:
         self._verify_state_evidence_pins(
             state_evidence_by_write, covered_writes, gate_tools_by_hash, report
         )
+
+        if assess_completeness:
+            if expected_receipt_set_root is None:
+                report.completeness_status = "NOT_EVALUABLE"
+            else:
+                actual_root = receipt_set_root(receipts_by_hash)
+                if (
+                    report.receipt_count != expected_receipt_count
+                    or actual_root != expected_receipt_set_root
+                ):
+                    report.completeness_status = "REFUSE"
+                    report.errors.append(
+                        "receipt-set completeness mismatch: expected "
+                        f"count={expected_receipt_count}, root={expected_receipt_set_root}; "
+                        f"observed count={report.receipt_count}, root={actual_root}"
+                    )
+                else:
+                    report.completeness_status = "PASS"
+            if not report.valid or report.completeness_status == "REFUSE":
+                report.overall_verdict = "REFUSE"
+            elif report.completeness_status == "NOT_EVALUABLE":
+                report.overall_verdict = "NOT_EVALUABLE"
+            else:
+                report.overall_verdict = "ALLOW"
 
         return report
 
