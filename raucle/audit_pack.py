@@ -429,7 +429,7 @@ def verify_pack(
     expected_receipt_count: int | None = None,
     require_complete: bool = False,
 ) -> PackVerdict:
-    """Verify an audit pack **fully offline** — no network, no external inputs.
+    """Verify an audit pack **fully offline** — no network; optional trust pins are caller-supplied.
 
     Checks, all of which must pass for ``ok``:
 
