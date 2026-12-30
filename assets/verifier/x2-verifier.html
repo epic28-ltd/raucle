@@ -1358,6 +1358,10 @@ var X2V = (function () {
     chain.lines.forEach(function (l) {
       receiptReasons = receiptReasons.concat(l.reasons);
     });
+    if (chain.completeness_reason) receiptReasons.push(chain.completeness_reason);
+    if (chain.completeness_status === "NOT_EVALUABLE") {
+      receiptReasons.push("receipt-set completeness is NOT_EVALUABLE: no independently pinned root/count supplied");
+    }
     out.reasons = out.registry_reasons.concat(receiptReasons, out.scope_reasons, out.log_reasons);
     out.valid = reg.ok && chain.valid && out.scope !== false &&
       (out.log_status === null || out.log_status === "LOG-INCLUDED") &&
@@ -1542,6 +1546,11 @@ document.getElementById("xorg-run").addEventListener("click", async function () 
       var legs = [];
       legs.push({ ok: v.registry_ok, check: "registry artifact (chain + operator anchor + freshness)", reasons: v.registry_reasons });
       legs.push({ ok: v.chain_valid, check: "receipt signature via registry-resolved key (" + v.receipt_count + " receipts)", reasons: v.chain_valid ? [] : ["per-receipt failures listed below"] });
+      if (v.completeness_status) {
+        legs.push({ ok: v.completeness_status === "PASS", check: "receipt-set completeness (" + v.completeness_status + ")",
+          reasons: v.completeness_reason ? [v.completeness_reason] :
+            (v.completeness_status === "NOT_EVALUABLE" ? ["no independently pinned receipt-set root/count supplied"] : []) });
+      }
       legs.push({ ok: v.scope, check: "scope: what was allowed (published capability statement)", reasons: v.scope === null ? [v.scope_reasons[0] || "scope unstated"] : v.scope_reasons });
       if (v.log_status !== null) {
         legs.push({ ok: v.log_status === "LOG-INCLUDED", check: "registration: transparency log inclusion (" + v.log_status + ")", reasons: v.log_reasons });
