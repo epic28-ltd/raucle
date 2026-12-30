@@ -603,7 +603,7 @@ var X2V = (function () {
     });
     var chainRes = { valid: false, receipt_count: 0, lines: [] };
     try {
-      chainRes = await verifyChainText(text("chain.jsonl"), keymap);
+      chainRes = await verifyChainText(text("chain.jsonl"), keymap, opts);
       if (!chainRes.valid) {
         /* per-line details carry the named reasons; a summary check too */
       }
@@ -613,12 +613,24 @@ var X2V = (function () {
     verdict.chain_valid = chainRes.valid;
     verdict.receipt_count = chainRes.receipt_count;
     verdict.lines = chainRes.lines;
+    verdict.completeness_status = chainRes.completeness_status;
+    verdict.overall_verdict = chainRes.overall_verdict;
     verdict.checks.push({
       check: "receipt chain vs bundled keys (" + chainRes.receipt_count + " receipts)",
       ok: chainRes.valid,
       reasons: (chainRes.errors || []).concat(chainRes.valid ? [] : ["per-receipt failures listed below"]),
     });
-    verdict.ok = verdict.index_signature_ok && verdict.integrity_ok && verdict.manifest_signature_ok && verdict.chain_valid && verdict.signer_trusted !== false;
+    if (chainRes.completeness_status) {
+      verdict.checks.push({
+        check: "receipt-set completeness",
+        ok: chainRes.completeness_status === "PASS",
+        reasons: chainRes.completeness_reason ? [chainRes.completeness_reason] :
+          (chainRes.completeness_status === "NOT_EVALUABLE" ? ["no independently pinned receipt-set root/count supplied"] : []),
+      });
+    }
+    verdict.ok = verdict.index_signature_ok && verdict.integrity_ok && verdict.manifest_signature_ok &&
+      verdict.chain_valid && verdict.signer_trusted !== false &&
+      (!chainRes.overall_verdict || chainRes.overall_verdict === "ALLOW");
     return verdict;
   }
 
@@ -1244,10 +1256,10 @@ var X2V = (function () {
       out.issuer = record.issuer;
       out.key_id = kid;
     }
-    var chain = await verifyChainText(chainText, keymap);
+    var chain = await verifyChainText(chainText, keymap, opts);
     out.chain_valid = chain.valid;
     out.receipt_count = chain.receipt_count;
-    out.lines = chain.lines;
+    out.lines = chain.lines;\n    out.completeness_status = chain.completeness_status;\n    out.overall_verdict = chain.overall_verdict;\n    if (chain.completeness_reason) out.completeness_reason = chain.completeness_reason;
     /* the scope leg: per signing key with a published statement. A signing
        key the registry resolves but publishes no statement for is NOT
        skipped in a mixed chain: while other keys' scope material is held,
@@ -1348,7 +1360,8 @@ var X2V = (function () {
     });
     out.reasons = out.registry_reasons.concat(receiptReasons, out.scope_reasons, out.log_reasons);
     out.valid = reg.ok && chain.valid && out.scope !== false &&
-      (out.log_status === null || out.log_status === "LOG-INCLUDED");
+      (out.log_status === null || out.log_status === "LOG-INCLUDED") &&
+      (!chain.overall_verdict || chain.overall_verdict === "ALLOW");
     return out;
   }
 
