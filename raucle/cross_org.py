@@ -81,6 +81,8 @@ class CrossOrgVerdict:
     checkpoint_iat: int | None = None
     head_index: int = -1
     head_hash: str = ""
+    completeness_status: str | None = None
+    overall_verdict: str | None = None
 
 
 def _refuse(reasons: list[str], verdict: CrossOrgVerdict | None = None) -> CrossOrgVerdict:
@@ -383,7 +385,12 @@ def _published_statements(
 
 
 def _run_provenance_leg(
-    verifier: ProvenanceVerifier, envelopes: list[dict[str, Any]]
+    verifier: ProvenanceVerifier,
+    envelopes: list[dict[str, Any]],
+    *,
+    expected_receipt_set_root: str | None = None,
+    expected_receipt_count: int | None = None,
+    require_complete: bool = False,
 ) -> VerificationReport:
     """The receipt leg: the same :class:`ProvenanceVerifier` an auditor
     runs over an exported chain. The envelopes are written to a temporary
@@ -397,7 +404,12 @@ def _run_provenance_leg(
             tmp = Path(fh.name)
             for env in envelopes:
                 fh.write(json.dumps(env) + "\n")
-        return verifier.verify_chain(tmp)
+        return verifier.verify_chain(
+            tmp,
+            expected_receipt_set_root=expected_receipt_set_root,
+            expected_receipt_count=expected_receipt_count,
+            require_complete=require_complete,
+        )
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
@@ -442,6 +454,9 @@ def verify_receipt_cross_org(
     log_operator_public_key_pem: str | None = None,
     pq_public_keys: dict[str, bytes | str] | None = None,
     require_pq: bool = False,
+    expected_receipt_set_root: str | None = None,
+    expected_receipt_count: int | None = None,
+    require_complete: bool = False,
 ) -> CrossOrgVerdict:
     """Verify another organisation's receipt offline through the Trust
     Registry: signature (who signed), scope (what was allowed), and,
@@ -559,6 +574,16 @@ def verify_receipt_cross_org(
         envelopes,
     )
     _classify_scope(verdict, report, caps, kids)
+    verdict.completeness_status = report.completeness_status
+    verdict.overall_verdict = report.overall_verdict
+    if report.overall_verdict and report.overall_verdict != "ALLOW":
+        verdict.valid = False
+        if report.completeness_status == "NOT_EVALUABLE":
+            verdict.reasons.append(
+                "receipt-set completeness is NOT_EVALUABLE: no independently pinned root/count supplied"
+            )
+        elif report.completeness_status == "REFUSE":
+            verdict.reasons.append("receipt-set completeness check refused the supplied chain")
 
     # -- the registration leg (when a proof is supplied) ---------------------
     # The registration leg binds the chain's LEAF receipt (the last
