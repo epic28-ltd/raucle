@@ -377,7 +377,9 @@ var X2V = (function () {
     return "sha256:" + await sha256hex(enc(material));
   }
 
-  async function verifyChainText(text, keymap, opts) {\n    opts = opts || {};\n    var rawLines = String(text).replace(/\r/g, "").split("\n").filter(function (l) { return l.trim(); });
+  async function verifyChainText(text, keymap, opts) {
+    opts = opts || {};
+    var rawLines = String(text).replace(/\r/g, "").split("\n").filter(function (l) { return l.trim(); });
     var results = [];
     var hashes = Object.create(null);
     var valid = true;
@@ -1259,7 +1261,10 @@ var X2V = (function () {
     var chain = await verifyChainText(chainText, keymap, opts);
     out.chain_valid = chain.valid;
     out.receipt_count = chain.receipt_count;
-    out.lines = chain.lines;\n    out.completeness_status = chain.completeness_status;\n    out.overall_verdict = chain.overall_verdict;\n    if (chain.completeness_reason) out.completeness_reason = chain.completeness_reason;
+    out.lines = chain.lines;
+    out.completeness_status = chain.completeness_status;
+    out.overall_verdict = chain.overall_verdict;
+    if (chain.completeness_reason) out.completeness_reason = chain.completeness_reason;
     /* the scope leg: per signing key with a published statement. A signing
        key the registry resolves but publishes no statement for is NOT
        skipped in a mixed chain: while other keys' scope material is held,
@@ -1536,7 +1541,8 @@ document.getElementById("xorg-run").addEventListener("click", async function () 
     if (logProof) opts.logProofText = logProof;
     if (logKey) opts.logOperatorPem = logKey;
     try {
-      Object.assign(opts, completenessOptions());\n      var v = await X2V.verifyCrossOrg(receipt, registry, opts);
+      Object.assign(opts, completenessOptions());
+      var v = await X2V.verifyCrossOrg(receipt, registry, opts);
       var label = "cross-org receipt";
       if (v.issuer) label += " from " + v.issuer;
       if (v.log_status === "LOG-INCLUDED" && v.registered_at != null) {

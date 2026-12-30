@@ -156,7 +156,7 @@ def test_audit_pack_can_require_an_external_receipt_set_pin(tmp_path):
     # the independently pinned original receipt-set commitment exposes loss.
     first = json.loads(chain.read_text().splitlines()[0])
     truncated = tmp_path / "truncated.jsonl"
-    truncated.write_text(json.dumps(first) + "\\n")
+    truncated.write_text(json.dumps(first) + "\n")
     truncated_pack = tmp_path / "truncated-pack"
     build_pack(
         chain_path=truncated,
