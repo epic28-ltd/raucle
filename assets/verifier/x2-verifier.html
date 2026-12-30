@@ -52,6 +52,11 @@ Verify against the keys the pack carried (below) or a pasted PEM.</p>
 <textarea id="pastec" placeholder='{"receipt_hash":"sha256:…","jws":"…"}'></textarea>
 <textarea id="pastek" placeholder="optional: -----BEGIN PUBLIC KEY----- (one Ed25519 PEM; its base64 key_id is shown after verify)"></textarea>
 <button id="runpaste">verify pasted</button>
+<div class="muted">Optional completeness trust pin (obtain root/count independently of this chain):</div>
+<input id="complete-root" placeholder="expected receipt-set root (sha256:…)" />
+<input id="complete-count" type="number" min="0" placeholder="expected unique receipt count" />
+<label><input id="complete-required" type="checkbox" /> Require completeness assessment</label>
+
 <h2>4 · Cross-org verification (X2 slice 3)</h2>
 <p class="muted">
   Verify <em>another</em> organisation's receipt with no prior key exchange and no
@@ -1427,12 +1432,24 @@ var X2V = (function () {
   function hasFile(name) {
     return files.some(function (f) { return f.path === name; });
   }
+  function completenessOptions() {
+    var root = document.getElementById("complete-root").value.trim();
+    var countText = document.getElementById("complete-count").value.trim();
+    var required = document.getElementById("complete-required").checked;
+    var opts = { requireComplete: required };
+    if (root || countText) {
+      if (!root || !countText) throw new Error("supply both the expected receipt-set root and count");
+      opts.expectedReceiptSetRoot = root;
+      opts.expectedReceiptCount = Number(countText);
+    }
+    return opts;
+  }
   async function runPack() {
     normalisePaths();
     var V = document.getElementById("verdict"), R = document.getElementById("results"), C = document.getElementById("packchecks");
     if (!hasFile("PACK.json")) return false;
     try {
-      var v = await X2V.verifyPack(files);
+      var v = await X2V.verifyPack(files, completenessOptions());
       renderVerdict(V, v.ok, "audit pack", v.receipt_count + " receipts" + (v.signer_key_id ? ", signer " + v.signer_key_id : ""));
       C.innerHTML = checkList(v.checks);
       R.innerHTML = table(v.lines);
@@ -1456,8 +1473,8 @@ var X2V = (function () {
       }
     });
     try {
-      var v = await X2V.verifyChainText(new TextDecoder().decode(chainFile.bytes), keymap);
-      renderVerdict(V, v.valid, "receipt chain (" + v.receipt_count + ")");
+      var v = await X2V.verifyChainText(new TextDecoder().decode(chainFile.bytes), keymap, completenessOptions());
+      renderVerdict(V, v.overall_verdict ? v.overall_verdict === "ALLOW" : v.valid, "receipt chain (" + v.receipt_count + ")", v.completeness_status || "");
       C.innerHTML = "";
       R.innerHTML = table(v.lines);
       return true;
@@ -1502,7 +1519,7 @@ document.getElementById("xorg-run").addEventListener("click", async function () 
     if (logProof) opts.logProofText = logProof;
     if (logKey) opts.logOperatorPem = logKey;
     try {
-      var v = await X2V.verifyCrossOrg(receipt, registry, opts);
+      Object.assign(opts, completenessOptions());\n      var v = await X2V.verifyCrossOrg(receipt, registry, opts);
       var label = "cross-org receipt";
       if (v.issuer) label += " from " + v.issuer;
       if (v.log_status === "LOG-INCLUDED" && v.registered_at != null) {
