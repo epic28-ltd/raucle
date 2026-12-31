@@ -59,7 +59,13 @@ def main() -> int:
     req = build_request(
         token, tool="transfer_funds", args={"to": "acct:b-co", "amount": 50}, nonce="h1"
     )
-    res = accept_call(req, registry=registry, responder_signer=org_b, responder_id="org-b.gateway", replay=replay_store)
+    res = accept_call(
+        req,
+        registry=registry,
+        responder_signer=org_b,
+        responder_id="org-b.gateway",
+        replay=replay_store,
+    )
     print(
         f"  Org B resolved Org A from the registry, then: {'ACCEPT' if res.accepted else 'REJECT'}"
     )
@@ -72,7 +78,13 @@ def main() -> int:
     bad = build_request(
         token, tool="transfer_funds", args={"to": "acct:attacker", "amount": 9900}, nonce="h2"
     )
-    res2 = accept_call(bad, registry=registry, responder_signer=org_b, responder_id="org-b.gateway", replay=replay_store)
+    res2 = accept_call(
+        bad,
+        registry=registry,
+        responder_signer=org_b,
+        responder_id="org-b.gateway",
+        replay=replay_store,
+    )
     print(f"  Org B decision: {'ACCEPT' if res2.accepted else 'REJECT'} ({res2.reason})")
     ack2_ok = verify_ack(res2.ack_receipt, registry=registry)[0]
     print(f"  The signed REJECT ack still verifies: {ack2_ok}\n")
