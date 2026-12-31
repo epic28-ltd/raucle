@@ -244,6 +244,8 @@ class PackVerdict:
     signer_trusted: bool | None = None
     receipt_count: int = 0
     reasons: list[str] = field(default_factory=list)
+    completeness_status: str | None = None
+    overall_verdict: str | None = None
 
 
 def _verify_pack_integrity(
@@ -342,7 +344,10 @@ def _verify_pack_chain(
     reasons: list[str],
     pq_public_keys: dict[str, bytes] | None = None,
     require_pq: bool = False,
-) -> tuple[bool, int]:
+    expected_receipt_set_root: str | None = None,
+    expected_receipt_count: int | None = None,
+    require_complete: bool = False,
+) -> tuple[bool, int, str | None, str | None]:
     """Verify the receipt chain against bundled keys (classical + PQ).
 
     ``require_pq`` mirrors the pack's own declaration: packs built with
@@ -357,19 +362,41 @@ def _verify_pack_chain(
                 public_keys=public_keys,
                 pq_public_keys=pq_public_keys or None,
                 require_pq=require_pq,
-            ).verify_chain(chain_member)
+            ).verify_chain(
+                chain_member,
+                expected_receipt_set_root=expected_receipt_set_root,
+                expected_receipt_count=expected_receipt_count,
+                require_complete=require_complete,
+            )
         except PQUnavailable as exc:
-            reasons.append(f"pack declares PQ-signed receipts but ML-DSA is unavailable: {exc}")
-            return False, 0
+            reasons.append(
+                f"pack declares PQ-signed receipts but ML-DSA is unavailable: {exc}"
+            )
+            return (
+                False,
+                0,
+                "NOT_EVALUABLE" if require_complete else None,
+                "REFUSE" if require_complete else None,
+            )
         if not verdict.valid:
             reasons.append("receipt chain did not verify against bundled keys")
             # Surface the verifier's specific errors (bounded) so the
             # verdict says WHY: require_pq strict mode, signature failures,
             # structural problems - not just the generic verdict.
             reasons.extend(verdict.errors[:5])
-        return verdict.valid, verdict.receipt_count
+        return (
+            verdict.valid,
+            verdict.receipt_count,
+            verdict.completeness_status,
+            verdict.overall_verdict,
+        )
     reasons.append("missing/untrusted chain.jsonl or bundled public keys")
-    return False, 0
+    return (
+        False,
+        0,
+        "NOT_EVALUABLE" if require_complete else None,
+        "REFUSE" if require_complete else None,
+    )
 
 
 def _verify_pack_reproducibility(
@@ -411,8 +438,15 @@ def _verify_pack_reproducibility(
         return False
 
 
-def verify_pack(pack_dir: str | Path, *, expected_signer: str | None = None) -> PackVerdict:
-    """Verify an audit pack **fully offline** — no network, no external inputs.
+def verify_pack(
+    pack_dir: str | Path,
+    *,
+    expected_signer: str | None = None,
+    expected_receipt_set_root: str | None = None,
+    expected_receipt_count: int | None = None,
+    require_complete: bool = False,
+) -> PackVerdict:
+    """Verify an audit pack **fully offline** — no network; optional trust pins are caller-supplied.
 
     Checks, all of which must pass for ``ok``:
 
@@ -444,54 +478,26 @@ def verify_pack(pack_dir: str | Path, *, expected_signer: str | None = None) -> 
     if not index_path.is_file():
         return PackVerdict(False, False, False, False, False, reasons=[f"missing {INDEX_NAME}"])
     index = json.loads(index_path.read_text())
+    index_ok, index_signer = _verify_index_signature(index)
+    if not index_ok:
+        reasons.append("PACK.json index signature did not verify")
 
-    # The index is itself signed, so its member digests are under signature: a
-    # member cannot be forged-and-re-indexed (even a member whose bytes do not
-    # flow into the manifest body, e.g. an unused capability-token field) without
-    # the audit private key. `index_signer` is the authoritative custodian id.
-    index_signature_ok, index_signer = _verify_index_signature(index)
-    if not index_signature_ok:
-        reasons.append("index (PACK.json) signature did not verify")
-
-    # 1. Integrity: resolve each member safely and check its hash.
     integrity_ok, resolved = _verify_pack_integrity(pack, index, reasons)
-
-    # 2. Manifest self-signature (+ optional pinned-signer trust anchor).
-    manifest_signature_ok, manifest, signer_key_id = _verify_pack_manifest(
-        resolved, index_signer, reasons
+    manifest_ok, manifest, signer_key_id = _verify_pack_manifest(resolved, index_signer, reasons)
+    public_keys, pq_public_keys, statements, capabilities, proofs = _load_pack_members(
+        index.get("members", []), resolved
     )
-
-    signer_trusted: bool | None = None
-    if expected_signer is not None:
-        signer_trusted = index_signature_ok and signer_key_id == expected_signer
-        if not signer_trusted:
-            reasons.append(
-                f"custodian signer {signer_key_id!r} does not match pinned key {expected_signer!r}"
-            )
-
-    # Reload bundled public keys + capability statements (only verified members).
-    members = index.get("members", [])
-    (
-        public_keys,
-        pq_public_keys,
-        statements,
-        capabilities,
-        proofs,
-    ) = _load_pack_members(members, resolved)
-    require_pq = bool(index.get("require_pq", False))
-
-    # 3. Chain verifies against the bundled keys alone (classical + any PQ keys).
-    chain_member = resolved.get(_CHAIN_JSONL)
-    chain_valid, receipt_count = _verify_pack_chain(
+    chain_ok, receipt_count, completeness_status, overall_verdict = _verify_pack_chain(
         resolved,
         public_keys,
         reasons,
         pq_public_keys=pq_public_keys,
-        require_pq=require_pq,
+        require_pq=bool(index.get("require_pq")),
+        expected_receipt_set_root=expected_receipt_set_root,
+        expected_receipt_count=expected_receipt_count,
+        require_complete=require_complete,
     )
-
-    # 4. Reproducibility: signed manifest body AND rendered report must follow
-    #    from the bundled evidence — neither view doctorable independently.
+    chain_member = resolved.get(_CHAIN_JSONL)
     reproducible = _verify_pack_reproducibility(
         resolved,
         manifest,
@@ -504,23 +510,35 @@ def verify_pack(pack_dir: str | Path, *, expected_signer: str | None = None) -> 
         reasons,
     )
 
-    ok = (
-        index_signature_ok
-        and integrity_ok
-        and manifest_signature_ok
-        and chain_valid
-        and reproducible
-        and signer_trusted is not False
+    signer_trusted = None
+    if expected_signer is not None:
+        signer_trusted = signer_key_id == expected_signer
+        if not signer_trusted:
+            reasons.append(
+                f"manifest signer {signer_key_id!r} does not match expected {expected_signer!r}"
+            )
+
+    ok = all(
+        [
+            index_ok,
+            integrity_ok,
+            manifest_ok,
+            chain_ok,
+            reproducible,
+            signer_trusted is not False,
+        ]
     )
     return PackVerdict(
         ok=ok,
         integrity_ok=integrity_ok,
-        manifest_signature_ok=manifest_signature_ok,
-        chain_valid=chain_valid,
+        manifest_signature_ok=manifest_ok,
+        chain_valid=chain_ok,
         reproducible=reproducible,
-        index_signature_ok=index_signature_ok,
+        index_signature_ok=index_ok,
         signer_key_id=signer_key_id,
         signer_trusted=signer_trusted,
         receipt_count=receipt_count,
         reasons=reasons,
+        completeness_status=completeness_status,
+        overall_verdict=overall_verdict,
     )

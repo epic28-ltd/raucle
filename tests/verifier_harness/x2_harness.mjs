@@ -131,6 +131,26 @@ check(noKey.valid === false && noKey.lines.every((l) =>
   JSON.stringify(l.reasons).includes("no public key supplied")),
   "missing keys fail closed with named reason", noKey);
 
+// 8b. completeness is a separate dimension, anchored by caller-supplied root/count.
+const chainEnvs = chain.trim().split("\n").map((line) => JSON.parse(line));
+const fixturePem = td.decode(fs.readFileSync(path.join(packDir, ...PUBKEY_PATH.split("/"))));
+const fixtureKid = path.basename(PUBKEY_PATH).replace(/\.pem$/, "");
+const completenessKeys = Object.create(null);
+completenessKeys[fixtureKid] = X2V.pemToRawEd25519(fixturePem, "fixture key");
+const setRoot = await X2V.receiptSetRoot(chainEnvs.map((env) => env.receipt_hash));
+const completePass = await X2V.verifyChainText(chain, completenessKeys, {
+  expectedReceiptSetRoot: setRoot, expectedReceiptCount: 2, requireComplete: true,
+});
+check(completePass.valid === true && completePass.completeness_status === "PASS" &&
+  completePass.overall_verdict === "ALLOW", "complete receipt set passes", completePass);
+const truncatedPass = await X2V.verifyChainText(chainEnvs[0] && JSON.stringify(chainEnvs[0]),
+  completenessKeys, { expectedReceiptSetRoot: setRoot, expectedReceiptCount: 2, requireComplete: true });
+check(truncatedPass.valid === true && truncatedPass.completeness_status === "REFUSE" &&
+  truncatedPass.overall_verdict === "REFUSE", "truncated authentic prefix is refused as incomplete", truncatedPass);
+const noCompletenessPin = await X2V.verifyChainText(chain, completenessKeys, { requireComplete: true });
+check(noCompletenessPin.completeness_status === "NOT_EVALUABLE" &&
+  noCompletenessPin.overall_verdict === "NOT_EVALUABLE", "missing completeness pin is not evaluable", noCompletenessPin);
+
 // 9. single pasted receipt: green with the pack's pubkey, warn without, red with wrong key
 const pem = td.decode(fs.readFileSync(path.join(packDir, ...PUBKEY_PATH.split("/"))));
 const firstLine = JSON.parse(chain.split("\n")[0]);
@@ -173,6 +193,20 @@ await check(xclean.valid === true, "cross-org clean verifies", xclean.reasons);
 await check(xclean.registry_ok && xclean.chain_valid && xclean.scope === true, "cross-org legs green", xclean.reasons);
 await check(xclean.log_status === "LOG-INCLUDED" && xclean.registered_at !== null, "registration leg included", xclean.log_reasons);
 await check(xclean.issuer === "org-a" && xclean.receipt_count === 2, "issuer and receipt count", [xclean.issuer, xclean.receipt_count]);
+
+const xorgEnvs = xorg.chain.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+const xorgRoot = await X2V.receiptSetRoot(xorgEnvs.map((env) => env.receipt_hash));
+const xorgPinned = await X2V.verifyCrossOrg(xorg.chain, xorg.registry, xopts({
+  expectedReceiptSetRoot: xorgRoot, expectedReceiptCount: xorgEnvs.length, requireComplete: true,
+}));
+await check(xorgPinned.valid === true && xorgPinned.completeness_status === "PASS" &&
+  xorgPinned.overall_verdict === "ALLOW", "cross-org complete receipt set passes", xorgPinned.reasons);
+const xorgTruncated = await X2V.verifyCrossOrg(JSON.stringify(xorgEnvs[0]), xorg.registry, xopts({
+  logProofText: null, logOperatorPem: null,
+  expectedReceiptSetRoot: xorgRoot, expectedReceiptCount: xorgEnvs.length, requireComplete: true,
+}));
+await check(xorgTruncated.valid === false && xorgTruncated.completeness_status === "REFUSE" &&
+  xorgTruncated.overall_verdict === "REFUSE", "cross-org truncated set refused", xorgTruncated.reasons);
 
 // 10b. cross-org without the log proof: still valid, residual named
 const xnoLog = await X2V.verifyCrossOrg(xorg.chain, xorg.registry, xopts({ logProofText: null, logOperatorPem: null }));

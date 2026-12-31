@@ -12,6 +12,8 @@
     "fixtures/fixture-pack/manifest.json": "70718c00f441811ed4c60f9ca034b66db6c48a1021506d20510532c1b5b9da1b",
     "fixtures/fixture-pack/pubkeys/6a1521989e13ddb8.pem": "6a1521989e13ddb82ec636d66c0af8ff387f5b505d72a78efe97f4beffdd93e3",
     "fixtures/fixture-pack/report.html": "1f9f4850c7a0be71505831065dc6de0c35b97d5eefabe89440984177aaefb8b0",
-    "x2-verifier.html": "e23e8fc9ad0934d6ff3e05d7de74ce8fd9f02e161eede9070e991248c80d710a"
+    "x2-verifier.html": "3acba18c98a2f4e227def77905c68052e476b0a9bc47692b605f236055eaa2b7",
+    "x2-verifier.html.before-js-repair": "03fc97b6266f6273da0e15cd0af8cfb623d0197a34e5967655a03bbcb8c7d903",
+    "x2-verifier.html.newline-backup": "2749f5e9cf7c5b80dba258b39d9dfcbbd610a4386bbf46921fc8108d38de4bf9"
   }
 }

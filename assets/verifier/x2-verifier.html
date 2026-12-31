@@ -52,6 +52,11 @@ Verify against the keys the pack carried (below) or a pasted PEM.</p>
 <textarea id="pastec" placeholder='{"receipt_hash":"sha256:…","jws":"…"}'></textarea>
 <textarea id="pastek" placeholder="optional: -----BEGIN PUBLIC KEY----- (one Ed25519 PEM; its base64 key_id is shown after verify)"></textarea>
 <button id="runpaste">verify pasted</button>
+<div class="muted">Optional completeness trust pin (obtain root/count independently of this chain):</div>
+<input id="complete-root" placeholder="expected receipt-set root (sha256:…)" />
+<input id="complete-count" type="number" min="0" placeholder="expected unique receipt count" />
+<label><input id="complete-required" type="checkbox" /> Require completeness assessment</label>
+
 <h2>4 · Cross-org verification (X2 slice 3)</h2>
 <p class="muted">
   Verify <em>another</em> organisation's receipt with no prior key exchange and no
@@ -360,7 +365,20 @@ var X2V = (function () {
     return r;
   }
 
-  async function verifyChainText(text, keymap) {
+  async function receiptSetRoot(receiptHashes) {
+    var hashes = receiptHashes.slice();
+    var digestPattern = /^sha256:[0-9a-f]{64}$/;
+    if (hashes.some(function (h) { return typeof h !== "string" || !digestPattern.test(h); })) {
+      throw new Error("receipt-set members must be sha256:<64 lowercase hex> digests");
+    }
+    if (new Set(hashes).size !== hashes.length) throw new Error("receipt-set members must be unique");
+    hashes.sort();
+    var material = "raucle-receipt-set/v1\\n" + hashes.map(function (h) { return h + "\\n"; }).join("");
+    return "sha256:" + await sha256hex(enc(material));
+  }
+
+  async function verifyChainText(text, keymap, opts) {
+    opts = opts || {};
     var rawLines = String(text).replace(/\r/g, "").split("\n").filter(function (l) { return l.trim(); });
     var results = [];
     var hashes = Object.create(null);
@@ -399,7 +417,36 @@ var X2V = (function () {
         });
       } catch (e) { /* already failing above */ }
     });
-    return { valid: valid, receipt_count: results.length, lines: results };
+    var out = { valid: valid, receipt_count: results.length, lines: results };
+    var assess = opts.requireComplete === true ||
+      opts.expectedReceiptSetRoot !== undefined || opts.expectedReceiptCount !== undefined;
+    if (assess) {
+      if ((opts.expectedReceiptSetRoot === undefined) !== (opts.expectedReceiptCount === undefined)) {
+        throw new Error("expectedReceiptSetRoot and expectedReceiptCount must be supplied together");
+      }
+      if (opts.expectedReceiptSetRoot === undefined) {
+        out.completeness_status = "NOT_EVALUABLE";
+      } else {
+        if (typeof opts.expectedReceiptSetRoot !== "string" ||
+            !/^sha256:[0-9a-f]{64}$/.test(opts.expectedReceiptSetRoot) ||
+            !Number.isSafeInteger(opts.expectedReceiptCount) || opts.expectedReceiptCount < 0) {
+          throw new Error("invalid expected receipt-set root/count");
+        }
+        var actualRoot = await receiptSetRoot(Object.keys(hashes));
+        if (Object.keys(hashes).length !== opts.expectedReceiptCount ||
+            actualRoot !== opts.expectedReceiptSetRoot) {
+          out.completeness_status = "REFUSE";
+          out.completeness_reason = "receipt-set completeness mismatch: expected count=" +
+            opts.expectedReceiptCount + ", root=" + opts.expectedReceiptSetRoot +
+            "; observed count=" + Object.keys(hashes).length + ", root=" + actualRoot;
+        } else {
+          out.completeness_status = "PASS";
+        }
+      }
+      out.overall_verdict = !valid || out.completeness_status === "REFUSE" ? "REFUSE" :
+        (out.completeness_status === "NOT_EVALUABLE" ? "NOT_EVALUABLE" : "ALLOW");
+    }
+    return out;
   }
 
   /* --- audit pack verification ------------------------------------------- */
@@ -558,7 +605,7 @@ var X2V = (function () {
     });
     var chainRes = { valid: false, receipt_count: 0, lines: [] };
     try {
-      chainRes = await verifyChainText(text("chain.jsonl"), keymap);
+      chainRes = await verifyChainText(text("chain.jsonl"), keymap, opts);
       if (!chainRes.valid) {
         /* per-line details carry the named reasons; a summary check too */
       }
@@ -568,12 +615,24 @@ var X2V = (function () {
     verdict.chain_valid = chainRes.valid;
     verdict.receipt_count = chainRes.receipt_count;
     verdict.lines = chainRes.lines;
+    verdict.completeness_status = chainRes.completeness_status;
+    verdict.overall_verdict = chainRes.overall_verdict;
     verdict.checks.push({
       check: "receipt chain vs bundled keys (" + chainRes.receipt_count + " receipts)",
       ok: chainRes.valid,
       reasons: (chainRes.errors || []).concat(chainRes.valid ? [] : ["per-receipt failures listed below"]),
     });
-    verdict.ok = verdict.index_signature_ok && verdict.integrity_ok && verdict.manifest_signature_ok && verdict.chain_valid && verdict.signer_trusted !== false;
+    if (chainRes.completeness_status) {
+      verdict.checks.push({
+        check: "receipt-set completeness",
+        ok: chainRes.completeness_status === "PASS",
+        reasons: chainRes.completeness_reason ? [chainRes.completeness_reason] :
+          (chainRes.completeness_status === "NOT_EVALUABLE" ? ["no independently pinned receipt-set root/count supplied"] : []),
+      });
+    }
+    verdict.ok = verdict.index_signature_ok && verdict.integrity_ok && verdict.manifest_signature_ok &&
+      verdict.chain_valid && verdict.signer_trusted !== false &&
+      (!chainRes.overall_verdict || chainRes.overall_verdict === "ALLOW");
     return verdict;
   }
 
@@ -1199,10 +1258,13 @@ var X2V = (function () {
       out.issuer = record.issuer;
       out.key_id = kid;
     }
-    var chain = await verifyChainText(chainText, keymap);
+    var chain = await verifyChainText(chainText, keymap, opts);
     out.chain_valid = chain.valid;
     out.receipt_count = chain.receipt_count;
     out.lines = chain.lines;
+    out.completeness_status = chain.completeness_status;
+    out.overall_verdict = chain.overall_verdict;
+    if (chain.completeness_reason) out.completeness_reason = chain.completeness_reason;
     /* the scope leg: per signing key with a published statement. A signing
        key the registry resolves but publishes no statement for is NOT
        skipped in a mixed chain: while other keys' scope material is held,
@@ -1301,15 +1363,20 @@ var X2V = (function () {
     chain.lines.forEach(function (l) {
       receiptReasons = receiptReasons.concat(l.reasons);
     });
+    if (chain.completeness_reason) receiptReasons.push(chain.completeness_reason);
+    if (chain.completeness_status === "NOT_EVALUABLE") {
+      receiptReasons.push("receipt-set completeness is NOT_EVALUABLE: no independently pinned root/count supplied");
+    }
     out.reasons = out.registry_reasons.concat(receiptReasons, out.scope_reasons, out.log_reasons);
     out.valid = reg.ok && chain.valid && out.scope !== false &&
-      (out.log_status === null || out.log_status === "LOG-INCLUDED");
+      (out.log_status === null || out.log_status === "LOG-INCLUDED") &&
+      (!chain.overall_verdict || chain.overall_verdict === "ALLOW");
     return out;
   }
 
   return {
     b64uDecode: b64uDecode, b64Decode: b64Decode, canonBytes: canonBytes, canon: canon,
-    parseNoDup: parseNoDup, sha256hex: sha256hex, pemToRawEd25519: pemToRawEd25519,
+    parseNoDup: parseNoDup, sha256hex: sha256hex, receiptSetRoot: receiptSetRoot, pemToRawEd25519: pemToRawEd25519,
     edVerify: edVerify, verifyChainText: verifyChainText, verifyChainEnvelope: verifyChainEnvelope,
     verifyIndex: verifyIndex, verifyManifest: verifyManifest, verifyPack: verifyPack,
     verifySingleJWS: verifySingleJWS, verifyRegistryArtifact: verifyRegistryArtifact,
@@ -1387,12 +1454,24 @@ var X2V = (function () {
   function hasFile(name) {
     return files.some(function (f) { return f.path === name; });
   }
+  function completenessOptions() {
+    var root = document.getElementById("complete-root").value.trim();
+    var countText = document.getElementById("complete-count").value.trim();
+    var required = document.getElementById("complete-required").checked;
+    var opts = { requireComplete: required };
+    if (root || countText) {
+      if (!root || !countText) throw new Error("supply both the expected receipt-set root and count");
+      opts.expectedReceiptSetRoot = root;
+      opts.expectedReceiptCount = Number(countText);
+    }
+    return opts;
+  }
   async function runPack() {
     normalisePaths();
     var V = document.getElementById("verdict"), R = document.getElementById("results"), C = document.getElementById("packchecks");
     if (!hasFile("PACK.json")) return false;
     try {
-      var v = await X2V.verifyPack(files);
+      var v = await X2V.verifyPack(files, completenessOptions());
       renderVerdict(V, v.ok, "audit pack", v.receipt_count + " receipts" + (v.signer_key_id ? ", signer " + v.signer_key_id : ""));
       C.innerHTML = checkList(v.checks);
       R.innerHTML = table(v.lines);
@@ -1416,8 +1495,8 @@ var X2V = (function () {
       }
     });
     try {
-      var v = await X2V.verifyChainText(new TextDecoder().decode(chainFile.bytes), keymap);
-      renderVerdict(V, v.valid, "receipt chain (" + v.receipt_count + ")");
+      var v = await X2V.verifyChainText(new TextDecoder().decode(chainFile.bytes), keymap, completenessOptions());
+      renderVerdict(V, v.overall_verdict ? v.overall_verdict === "ALLOW" : v.valid, "receipt chain (" + v.receipt_count + ")", v.completeness_status || "");
       C.innerHTML = "";
       R.innerHTML = table(v.lines);
       return true;
@@ -1462,6 +1541,7 @@ document.getElementById("xorg-run").addEventListener("click", async function () 
     if (logProof) opts.logProofText = logProof;
     if (logKey) opts.logOperatorPem = logKey;
     try {
+      Object.assign(opts, completenessOptions());
       var v = await X2V.verifyCrossOrg(receipt, registry, opts);
       var label = "cross-org receipt";
       if (v.issuer) label += " from " + v.issuer;
@@ -1472,6 +1552,11 @@ document.getElementById("xorg-run").addEventListener("click", async function () 
       var legs = [];
       legs.push({ ok: v.registry_ok, check: "registry artifact (chain + operator anchor + freshness)", reasons: v.registry_reasons });
       legs.push({ ok: v.chain_valid, check: "receipt signature via registry-resolved key (" + v.receipt_count + " receipts)", reasons: v.chain_valid ? [] : ["per-receipt failures listed below"] });
+      if (v.completeness_status) {
+        legs.push({ ok: v.completeness_status === "PASS", check: "receipt-set completeness (" + v.completeness_status + ")",
+          reasons: v.completeness_reason ? [v.completeness_reason] :
+            (v.completeness_status === "NOT_EVALUABLE" ? ["no independently pinned receipt-set root/count supplied"] : []) });
+      }
       legs.push({ ok: v.scope, check: "scope: what was allowed (published capability statement)", reasons: v.scope === null ? [v.scope_reasons[0] || "scope unstated"] : v.scope_reasons });
       if (v.log_status !== null) {
         legs.push({ ok: v.log_status === "LOG-INCLUDED", check: "registration: transparency log inclusion (" + v.log_status + ")", reasons: v.log_reasons });
